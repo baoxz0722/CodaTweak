@@ -2215,7 +2215,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.28";
+    self.title = @"CodaTweak v1.29";
     return self;
 }
 
@@ -3896,6 +3896,15 @@ static NSString *CodaShortClassName(Class cls) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self hideBottomChromeViews]; });
         return;
     }
+    // v1.29: never sweep while Now Playing is open. The modal covers
+    // the tab bar and mini player, so there is nothing to hide — and
+    // the sweep's frame-only match can catch Now Playing content:
+    // the lyrics view exposes the volume slider (wide, short,
+    // bottom-anchored), the sweep sets alpha=0, and nothing ever
+    // restores it. Skipping the sweep while the modal is open
+    // prevents that. The tab bar stays hidden via CodaSetTabBarHidden
+    // in maintainSafariBar, which still runs.
+    if ([self isNowPlayingOpen]) return;
     UITabBarController *tabs = self.tabBarController;
     UIView *container = tabs ? tabs.view : nil;
     if (!container || container.bounds.size.height <= 0) return;
