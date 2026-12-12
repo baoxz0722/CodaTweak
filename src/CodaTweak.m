@@ -2215,7 +2215,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.28";
+    self.title = @"CodaTweak v1.30";
     return self;
 }
 
@@ -3621,6 +3621,23 @@ static NSString *CodaShortClassName(Class cls) {
     return [name containsString:@"TabBarContainer"];
 }
 
+/// v1.30: is this view inside the tab bar controller's presented
+/// view controller (e.g. the Now Playing fullScreenCover)? The
+/// mini player is never inside a modal — it lives in tabs.view /
+/// the floating bar. The Now Playing volume slider IS inside the
+/// modal, and the window-wide locator can mistake it for the
+/// accessory (its frame matches: 297x32, wide, short,
+/// bottom-anchored — the v1.29-log proved it with the ACC line).
+/// Any view inside the modal must never be returned as the
+/// accessory, and its subtree must never be searched.
+- (BOOL)isInPresentedViewController:(UIView *)view {
+    if (!view) return NO;
+    UITabBarController *tabs = self.tabBarController;
+    UIViewController *presented = tabs.presentedViewController;
+    if (!presented || !presented.view) return NO;
+    return view == presented.view || [view isDescendantOfView:presented.view];
+}
+
 /// Recursive locate: walk the whole subtree of the tab bar
 /// controller's view (the accessory may sit inside a wrapper, or
 /// inside the tab bar itself). Geometry is checked against the
@@ -3667,6 +3684,7 @@ static NSString *CodaShortClassName(Class cls) {
         // and the v17 sweep already skip scroll views for the
         // same reason; this locator was the only one that did not.
         if ([sub isKindOfClass:[UIScrollView class]]) continue;
+        if ([self isInPresentedViewController:sub]) continue;
         if ([self viewLooksLikeAccessory:sub inContainer:topContainer]) return sub;
         UIView *deeper = [self locateAccessoryFromView:sub topContainer:topContainer includeHidden:includeHidden];
         if (deeper) return deeper;
@@ -3782,6 +3800,7 @@ static NSString *CodaShortClassName(Class cls) {
         // tappability too, and must never be returned as the
         // accessory (see the note above).
         if ([sub isKindOfClass:[UIScrollView class]]) continue;
+        if ([self isInPresentedViewController:sub]) continue;
         if ([self viewLooksLikeAccessoryGeometry:sub inContainer:topContainer] &&
             [self subtreeContainsControlOrTapGesture:sub]) return sub;
         UIView *deeper = [self locateAccessoryByGeometryFromView:sub topContainer:topContainer includeHidden:includeHidden];
@@ -6056,6 +6075,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         if ([self isPlatterView:sub]) continue;
         if ([sub isKindOfClass:[UIScrollView class]]) continue;
         if ([sub isKindOfClass:[UITabBar class]]) continue;
+        if ([self isInPresentedViewController:sub]) continue;
         CGRect frame = [self untransformedFrameOfView:sub inContainer:topContainer];
         CGFloat bottomGap = tabBarTop - CGRectGetMaxY(frame);
         if (bottomGap >= -1.0 && bottomGap <= 24.0 &&
@@ -6180,6 +6200,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         if ([self isPlatterView:sub]) continue;
         if ([sub isKindOfClass:[UIScrollView class]]) continue;
         if ([sub isKindOfClass:[UITabBar class]]) continue;
+        if ([self isInPresentedViewController:sub]) continue;
         if ([self diagViewLooksLikeAccessoryRelaxedGeometry:sub inContainer:topContainer] &&
             ![self diagSubtreeContainsTabBar:sub]) return sub;
         UIView *deeper = [self findBottomAnchoredBarInView:sub topContainer:topContainer];
