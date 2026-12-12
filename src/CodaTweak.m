@@ -2215,7 +2215,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.28";
+    self.title = @"CodaTweak v1.29";
     return self;
 }
 
@@ -3899,6 +3899,18 @@ static NSString *CodaShortClassName(Class cls) {
     UITabBarController *tabs = self.tabBarController;
     UIView *container = tabs ? tabs.view : nil;
     if (!container || container.bounds.size.height <= 0) return;
+    // v1.29-log: detection only — log (throttled) when the sweep
+    // runs while Now Playing is open, so the log shows the sweep
+    // is active at the time the volume bar disappears. No behaviour
+    // change: the sweep still hides exactly what v1.28 hid.
+    if ([self isNowPlayingOpen]) {
+        static NSTimeInterval lastNPSweepLog = 0;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (now - lastNPSweepLog > 5.0) {
+            lastNPSweepLog = now;
+            [self diagLog:@"SWEEP tick nowPlaying=1"];
+        }
+    }
     if (!self.hiddenBottomViews) self.hiddenBottomViews = [NSMutableArray array];
     // 3000-node budget: a SwiftUI hierarchy is deep, and the
     // walk must never stall the main thread. The top level is
@@ -3941,6 +3953,11 @@ static NSString *CodaShortClassName(Class cls) {
                     [self.hiddenBottomViews addObject:sub];
                 }
                 sub.alpha = 0;
+                CGRect hf = [self untransformedFrameOfView:sub inContainer:topContainer];
+                [self diagLog:@"SWEEP hide %@ %.0fx%.0f @y=%.0f nowPlaying=%d",
+                    NSStringFromClass([sub class]),
+                    hf.size.width, hf.size.height, hf.origin.y,
+                    (int)[self isNowPlayingOpen]];
             }
             continue; // hidden with its subtree — do not descend
         }
@@ -3990,6 +4007,9 @@ static NSString *CodaShortClassName(Class cls) {
         return;
     }
     if (!self.hiddenBottomViews.count) return;
+    [self diagLog:@"SWEEP restore count=%lu nowPlaying=%d",
+        (unsigned long)self.hiddenBottomViews.count,
+        (int)[self isNowPlayingOpen]];
     for (UIView *v in self.hiddenBottomViews) {
         v.alpha = 1.0;
     }
