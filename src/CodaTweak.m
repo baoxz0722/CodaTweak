@@ -2203,6 +2203,22 @@ static NSString *CodaShortClassName(Class cls) {
 /// A dylib cannot insert a row into the app's SwiftUI settings list,
 /// so this is a separate UIKit page — the closest "inside Coda's
 /// Settings" entry point.
+/// Stops NSURLSession at a redirect response so the
+/// 检查更新 github.com endpoint can read the release tag
+/// from the Location header instead of following it.
+@interface CodaUpdateRedirectDelegate : NSObject <NSURLSessionTaskDelegate>
+@end
+
+@implementation CodaUpdateRedirectDelegate
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    completionHandler(nil);
+}
+@end
+
 @interface CodaPluginSettingsViewController : UITableViewController
 @property (nonatomic, strong) UISegmentedControl *styleSegmentedControl;
 // v1.26 (thirteenth pass): while YES, the "复制到剪贴板" row shows
@@ -2506,79 +2522,219 @@ static NSString *CodaShortClassName(Class cls) {
     });
 }
 
-/// 检查更新: query the latest GitHub release of
-/// meizijiu-18/CodaTweak, compare its tag numerically with
-/// the current plugin version (parsed from the settings
-/// title, e.g. v1.30 test / v1.29 official). Newer: open
-/// the release page in Safari. Equal/older: 已是最新版本.
-/// Network/parse failure: brief failure text, no crash.
+/// 检查更新: query the latest CodaTweak release through
+/// several endpoints, in order, until one succeeds:
+///   1. jsDelivr package metadata (versions[0].version)
+///   2. github.com releases/latest redirect Location header
+///   3. api.github.com releases/latest (tag_name)
+/// api.github.com is unreachable from some phone networks
+/// (device report 2026-12-14: 检查失败 on v1.29), so it is
+/// only the final fallback. The version is compared
+/// numerically with the current plugin version (parsed from
+/// the settings title, e.g. v1.30 / v1.29). Newer: open the
+/// release page in Safari. Equal/older: 已是最新版本. All
+/// endpoints failing: brief failure text, no crash. Every
+/// endpoint result/failure is diag-logged.
+- (void)finishUpdateCheckWithVersion:(NSString *)version
+                              source:(NSString *)source
+                             current:(NSArray<NSNumber *> *)current {
+    self.updateCheckInFlight = NO;
+    NSArray<NSNumber *> *latest =
+        [self versionComponentsFromString:version];
+    if (!latest.count || !current.count) {
+        [[CodaTweakManager sharedManager]
+            diagLog:@"UPDATE check failed source=%@ version=%@ current=%@",
+            source ?: @"none", version ?: @"none",
+            self.title ?: @""];
+        [self showUpdateFeedback:@"检查失败，请稍后再试"];
+        return;
+    }
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSNumber *component in latest) {
+        [parts addObject:component.stringValue];
+    }
+    NSString *normalized = [parts componentsJoinedByString:@"."];
+    if ([self version:latest isNewerThan:current]) {
+        [[CodaTweakManager sharedManager]
+            diagLog:@"UPDATE available version=%@ source=%@ current=%@",
+            normalized, source ?: @"none", self.title ?: @""];
+        [self showUpdateFeedback:nil];
+        NSURL *page = [NSURL URLWithString:[NSString stringWithFormat:
+            @"https://github.com/meizijiu-18/CodaTweak/releases/tag/v%@",
+            normalized]];
+        [[UIApplication sharedApplication] openURL:page
+                                           options:@{}
+                                 completionHandler:nil];
+    } else {
+        [[CodaTweakManager sharedManager]
+            diagLog:@"UPDATE latest version=%@ source=%@ current=%@",
+            normalized, source ?: @"none", self.title ?: @""];
+        [self showUpdateFeedback:@"已是最新版本"];
+    }
+}
+
+- (void)tryUpdateEndpointAtIndex:(NSInteger)index
+                         current:(NSArray<NSNumber *> *)current {
+    if (index > 2) {
+        self.updateCheckInFlight = NO;
+        [[CodaTweakManager sharedManager]
+            diagLog:@"UPDATE check failed endpoints=3 current=%@",
+            self.title ?: @""];
+        [self showUpdateFeedback:@"检查失败，请稍后再试"];
+        return;
+    }
+    NSArray<NSString *> *sources =
+        @[@"jsdelivr", @"github-redirect", @"github-api"];
+    NSArray<NSString *> *urls = @[
+        @"https://data.jsdelivr.com/v1/packages/gh/meizijiu-18/CodaTweak",
+        @"https://github.com/meizijiu-18/CodaTweak/releases/latest",
+        @"https://api.github.com/repos/meizijiu-18/CodaTweak/releases/latest",
+    ];
+    NSString *source = sources[(NSUInteger)index];
+    NSMutableURLRequest *request = [NSMutableURLRequest
+        requestWithURL:[NSURL URLWithString:urls[(NSUInteger)index]]
+           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+       timeoutInterval:10.0];
+    [request setValue:@"CodaTweak" forHTTPHeaderField:@"User-Agent"];
+    if (index == 0) {
+        [request setValue:@"application/json"
+            forHTTPHeaderField:@"Accept"];
+    } else if (index == 2) {
+        [request setValue:@"application/vnd.github+json"
+            forHTTPHeaderField:@"Accept"];
+    }
+    NSURLSessionConfiguration *configuration =
+        [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    configuration.timeoutIntervalForRequest = 10.0;
+    configuration.timeoutIntervalForResource = 15.0;
+    // Only the github.com endpoint needs redirect handling:
+    // stop at the 302 so the tag can be read from Location.
+    CodaUpdateRedirectDelegate *delegate = (index == 1)
+        ? [[CodaUpdateRedirectDelegate alloc] init] : nil;
+    __block NSURLSession *session = [NSURLSession
+        sessionWithConfiguration:configuration
+                        delegate:delegate
+                   delegateQueue:nil];
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDataTask *task = [session
+        dataTaskWithRequest:request
+          completionHandler:^(NSData *data, NSURLResponse *response,
+                              NSError *error) {
+        [session finishTasksAndInvalidate];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            NSInteger status = 0;
+            NSDictionary *headers = nil;
+            if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+                NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+                status = http.statusCode;
+                headers = http.allHeaderFields;
+            }
+            if (error) {
+                [[CodaTweakManager sharedManager]
+                    diagLog:@"UPDATE endpoint=%@ failed status=%ld "
+                             "error=%@:%ld %@",
+                    source, (long)status, error.domain,
+                    (long)error.code,
+                    error.localizedDescription ?: @"none"];
+                [strongSelf tryUpdateEndpointAtIndex:index + 1
+                                              current:current];
+                return;
+            }
+            NSString *version = nil;
+            NSString *reason = nil;
+            if (index == 1) {
+                NSString *location = headers[@"Location"]
+                    ?: headers[@"location"];
+                NSString *marker = @"/releases/tag/";
+                NSRange markerRange =
+                    [location rangeOfString:marker];
+                if (status >= 300 && status < 400 &&
+                    markerRange.location != NSNotFound) {
+                    NSString *tail = [location substringFromIndex:
+                        markerRange.location + markerRange.length];
+                    version = [tail componentsSeparatedByString:@"/"]
+                        .firstObject;
+                    NSRange query = [version rangeOfCharacterFromSet:
+                        [NSCharacterSet characterSetWithCharactersInString:
+                            @"?#"]];
+                    if (query.location != NSNotFound) {
+                        version = [version substringToIndex:query.location];
+                    }
+                } else {
+                    reason = [NSString stringWithFormat:
+                        @"no redirect tag location=%@",
+                        location ?: @"none"];
+                }
+            } else if (status < 200 || status >= 300) {
+                reason = @"http status";
+            } else {
+                NSError *jsonError = nil;
+                id json = data.length
+                    ? [NSJSONSerialization JSONObjectWithData:data
+                                                      options:0
+                                                        error:&jsonError]
+                    : nil;
+                if (index == 0) {
+                    id versions = [json isKindOfClass:[NSDictionary class]]
+                        ? ((NSDictionary *)json)[@"versions"] : nil;
+                    id first = [versions isKindOfClass:[NSArray class]]
+                        ? ((NSArray *)versions).firstObject : nil;
+                    id value = [first isKindOfClass:[NSDictionary class]]
+                        ? ((NSDictionary *)first)[@"version"] : nil;
+                    if ([value isKindOfClass:[NSString class]]) {
+                        version = value;
+                    }
+                } else {
+                    id value = [json isKindOfClass:[NSDictionary class]]
+                        ? ((NSDictionary *)json)[@"tag_name"] : nil;
+                    if ([value isKindOfClass:[NSString class]]) {
+                        version = value;
+                    }
+                }
+                if (!version.length) {
+                    reason = [NSString stringWithFormat:
+                        @"parse jsonError=%@",
+                        jsonError.localizedDescription ?: @"none"];
+                }
+            }
+            if (![strongSelf versionComponentsFromString:version].count) {
+                [[CodaTweakManager sharedManager]
+                    diagLog:@"UPDATE endpoint=%@ failed status=%ld "
+                             "version=%@ reason=%@",
+                    source, (long)status, version ?: @"none",
+                    reason ?: @"invalid version"];
+                [strongSelf tryUpdateEndpointAtIndex:index + 1
+                                              current:current];
+                return;
+            }
+            [[CodaTweakManager sharedManager]
+                diagLog:@"UPDATE endpoint=%@ success status=%ld version=%@",
+                source, (long)status, version];
+            [strongSelf finishUpdateCheckWithVersion:version
+                                              source:source
+                                             current:current];
+        });
+    }];
+    [task resume];
+}
+
 - (void)checkForUpdates {
     if (self.updateCheckInFlight) return;
     self.updateCheckInFlight = YES;
     [self showUpdateFeedback:@"正在检查…"];
-    NSURL *url = [NSURL URLWithString:
-        @"https://api.github.com/repos/meizijiu-18/CodaTweak/releases/latest"];
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
-    request.timeoutInterval = 15.0;
-    [request setValue:@"application/vnd.github+json"
-        forHTTPHeaderField:@"Accept"];
-    [request setValue:@"CodaTweak" forHTTPHeaderField:@"User-Agent"];
     NSArray<NSNumber *> *current =
         [self versionComponentsFromString:self.title];
-    __weak typeof(self) weakSelf = self;
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession]
-        dataTaskWithRequest:request
-          completionHandler:^(NSData *data, NSURLResponse *response,
-                              NSError *error) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf) return;
-            strongSelf.updateCheckInFlight = NO;
-            id json = nil;
-            if (!error && data.length) {
-                json = [NSJSONSerialization JSONObjectWithData:data
-                                                       options:0
-                                                         error:NULL];
-            }
-            NSString *tag = nil;
-            NSString *htmlURL = nil;
-            if ([json isKindOfClass:[NSDictionary class]]) {
-                id tagValue = ((NSDictionary *)json)[@"tag_name"];
-                if ([tagValue isKindOfClass:[NSString class]]) tag = tagValue;
-                id urlValue = ((NSDictionary *)json)[@"html_url"];
-                if ([urlValue isKindOfClass:[NSString class]]) htmlURL = urlValue;
-            }
-            NSArray<NSNumber *> *latest =
-                [strongSelf versionComponentsFromString:tag];
-            if (!tag.length || !latest.count || !current.count) {
-                [[CodaTweakManager sharedManager]
-                    diagLog:@"UPDATE check failed error=%@ tag=%@",
-                    error.localizedDescription ?: @"none", tag ?: @"none"];
-                [strongSelf showUpdateFeedback:@"检查失败，请稍后再试"];
-                return;
-            }
-            if ([strongSelf version:latest isNewerThan:current]) {
-                [[CodaTweakManager sharedManager]
-                    diagLog:@"UPDATE available tag=%@ current=%@",
-                    tag, strongSelf.title ?: @""];
-                [strongSelf showUpdateFeedback:nil];
-                NSURL *page = [NSURL URLWithString:htmlURL ?: @""];
-                if (!page) {
-                    page = [NSURL URLWithString:
-                        @"https://github.com/meizijiu-18/CodaTweak/releases/latest"];
-                }
-                [[UIApplication sharedApplication] openURL:page
-                                                   options:@{}
-                                         completionHandler:nil];
-            } else {
-                [[CodaTweakManager sharedManager]
-                    diagLog:@"UPDATE latest tag=%@ current=%@",
-                    tag, strongSelf.title ?: @""];
-                [strongSelf showUpdateFeedback:@"已是最新版本"];
-            }
-        });
-    }];
-    [task resume];
+    if (!current.count) {
+        self.updateCheckInFlight = NO;
+        [[CodaTweakManager sharedManager]
+            diagLog:@"UPDATE check failed current=%@",
+            self.title ?: @""];
+        [self showUpdateFeedback:@"检查失败，请稍后再试"];
+        return;
+    }
+    [self tryUpdateEndpointAtIndex:0 current:current];
 }
 
 /// v1.26 (thirteenth pass): the diagnostic-log switch. Off stops
