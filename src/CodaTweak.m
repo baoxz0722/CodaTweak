@@ -1756,6 +1756,51 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     return NO;
 }
 
+/// v1.30-scroll-probe (log-only): read-only trait access. The dylib
+/// is built against the iOS 18 SDK, which has no iOS 26 symbol for
+/// tabAccessoryEnvironment, so the read goes through runtime
+/// (NSSelectorFromString + objc_msgSend after respondsToSelector:).
+/// No setter is defined or called anywhere in this build — the
+/// trait-override setters appear ONLY inside respondsToSelector:
+/// checks in probeTraitCapability.
+
+typedef id (*ProbeGetTraitOverridesFn)(id, SEL);
+typedef NSInteger (*ProbeGetTabAccessoryEnvironmentFn)(id, SEL);
+
+/// The container's traitOverrides object (UIView.traitOverrides,
+/// iOS 17+), or nil when absent. READ-ONLY use here: only
+/// respondsToSelector: is ever called on it in this build.
+static id ProbeTraitOverridesForView(UIView *view) {
+    SEL sel = NSSelectorFromString(@"traitOverrides");
+    if (sel && view && [view respondsToSelector:sel]) {
+        @try {
+            return ((ProbeGetTraitOverridesFn)objc_msgSend)(view, sel);
+        } @catch (NSException *e) {
+            return nil;
+        }
+    }
+    return nil;
+}
+
+/// Read UITraitTabAccessoryEnvironment from a view's trait
+/// collection. Returns -1 when the getter does not exist
+/// (iOS < 26) or the read fails. NEVER read the value from the
+/// overrides object — it throws when unset.
+static NSInteger ProbeTabAccessoryEnvironmentForView(UIView *view) {
+    if (!view) return -1;
+    @try {
+        id traits = view.traitCollection;
+        if (!traits) return -1;
+        SEL sel = NSSelectorFromString(@"tabAccessoryEnvironment");
+        if (sel && [traits respondsToSelector:sel]) {
+            return ((ProbeGetTabAccessoryEnvironmentFn)objc_msgSend)(traits, sel);
+        }
+    } @catch (NSException *e) {
+        return -1;
+    }
+    return -1;
+}
+
 /// v1.26 (eighth pass, diagnostic only): shorten a class name for
 /// log lines — Swift class names can be 100+ chars, which would
 /// eat the whole 40-line viewer.
@@ -2031,6 +2076,13 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) CGFloat lastScrollDumpOffY;
 @property (nonatomic, assign) BOOL scrollDumpOffYKnown;
 @property (nonatomic, assign) NSInteger lastScrollDumpSel;
+// v1.30-scroll-probe (log-only): probe state. No behaviour change.
+@property (nonatomic, assign) BOOL probeMinimizLoggedAtLaunch;
+@property (nonatomic, assign) BOOL probeCapabilityLogged;
+@property (nonatomic, assign) BOOL probeTraitNoContainerLogged;
+@property (nonatomic, assign) NSInteger probeLastTrait;
+@property (nonatomic, assign) BOOL probeTraitKnown;
+@property (nonatomic, assign) NSInteger probeLastPlatterConfig;
 @property (nonatomic, copy) NSString *currentStyle;
 @property (nonatomic, strong) NSTimer *nowPlayingTimer;
 @property (nonatomic, strong) NSTimer *installRetryTimer;
@@ -2171,6 +2223,16 @@ static NSString *CodaShortClassName(Class cls) {
     logged:(NSInteger *)logged walked:(NSInteger *)walked;
 - (void)diagLogAccessorySearchAcrossWindows;
 - (void)diagLogScrollHeartbeat;
+// v1.30-scroll-probe (log-only, read-only; defined below their
+// callers).
+- (void)probeMinimizSetterSearch;
+- (void)probeTraitCapability;
+- (void)probeTraitHeartbeat;
+- (UIView *)probeAccessoryContainerInView:(UIView *)view remaining:(NSInteger *)remaining;
+- (UIView *)probeGraphicsViewInContainer:(UIView *)container;
+- (UIView *)probeGraphicsViewInView:(UIView *)view remaining:(NSInteger *)remaining;
+- (NSInteger)probePlatterConfigForTabs:(UITabBarController *)tabs;
+- (void)probeFindPlattersInView:(UIView *)view remaining:(NSInteger *)remaining itemPlatter:(UIView **)itemPlatter compactPlatter:(UIView **)compactPlatter;
 - (void)installForegroundObserver;
 - (UIScrollView *)mainScrollViewForSelectedTab;
 - (UIScrollView *)mainScrollViewInView:(UIView *)view remaining:(NSInteger *)remaining;
@@ -2215,7 +2277,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.29";
+    self.title = @"CodaTweak v1.30";
     return self;
 }
 
@@ -2707,6 +2769,9 @@ static NSString *CodaShortClassName(Class cls) {
         if (CFAbsoluteTimeGetCurrent() - strongSelf.lastForegroundReturnTime < 1.0) return;
         strongSelf.lastForegroundReturnTime = CFAbsoluteTimeGetCurrent();
         [strongSelf diagLog:@"FG notification received"];
+        // v1.30-scroll-probe (log-only): rank-3 setter search, once
+        // per foreground return. Read-only; no setter is called.
+        [strongSelf probeMinimizSetterSearch];
         // v1.26 (thirteenth pass): tap the currently selected tab
         // button once, 0.4s after the return, so the UI is back
         // before the tap. The 1s dedupe above guarantees one
@@ -3173,6 +3238,17 @@ static NSString *CodaShortClassName(Class cls) {
         [self diagLog:@"HB NO live controller"];
         return;
     }
+    // v1.30-scroll-probe (log-only): once at launch, when the
+    // controller first exists — the rank-3 setter search and the
+    // trait-override capability probe. Read-only.
+    if (!self.probeMinimizLoggedAtLaunch) {
+        self.probeMinimizLoggedAtLaunch = YES;
+        [self probeMinimizSetterSearch];
+    }
+    if (!self.probeCapabilityLogged) {
+        self.probeCapabilityLogged = YES;
+        [self probeTraitCapability];
+    }
     UITabBarController *tabs = self.tabBarController;
     NSInteger getter = CodaGetTabBarMinimizeBehavior(tabs);
     NSInteger selected = tabs.selectedIndex;
@@ -3219,6 +3295,238 @@ static NSString *CodaShortClassName(Class cls) {
         self.lastScrollDumpOffY = offY;
         self.scrollDumpOffYKnown = YES;
         self.lastScrollDumpSel = selected;
+    }
+    // v1.30-scroll-probe (log-only): native trait + frames,
+    // change-only. Read-only.
+    [self probeTraitHeartbeat];
+}
+
+#pragma mark - v1.30-scroll-probe (log-only, read-only)
+
+/// Probe 1 (rank-3 setter search): enumerate methods whose names
+/// contain "minimiz" on the five classes that could own the
+/// minimized state, and probe respondsToSelector: for the most
+/// plausible setter/getter names on the live tab bar controller
+/// and tab bar. READ-ONLY: no candidate is ever called. Runs once
+/// at launch (first heartbeat with a live controller) and once per
+/// foreground return.
+- (void)probeMinimizSetterSearch {
+    if (![NSThread isMainThread]) return;
+    if (![self refreshTabBarController]) {
+        [self diagLog:@"FG PROBE minimiz no tabs"];
+        return;
+    }
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs) {
+        [self diagLog:@"FG PROBE minimiz no tabs"];
+        return;
+    }
+    NSArray<NSString *> *classNames = @[
+        @"UITabBarController", @"UITabBar",
+        @"_UITabBarContainerView", @"_UITabBarContainerWrapperView",
+        @"_UITabAccessoryContainer",
+    ];
+    BOOL anyMethod = NO;
+    for (NSString *className in classNames) {
+        Class cls = NSClassFromString(className);
+        if (!cls) continue;
+        @try {
+            unsigned int count = 0;
+            Method *methods = class_copyMethodList(cls, &count);
+            if (methods) {
+                for (unsigned int i = 0; i < count; i++) {
+                    SEL sel = method_getName(methods[i]);
+                    const char *name = sel_getName(sel);
+                    if (!name) continue;
+                    NSString *selName = [NSString stringWithUTF8String:name];
+                    if ([[selName lowercaseString] containsString:@"minimiz"]) {
+                        [self diagLog:@"FG PROBE minimiz %@ %@",
+                            className, selName];
+                        anyMethod = YES;
+                    }
+                }
+                free(methods);
+            }
+        } @catch (NSException *e) {
+            [self diagLog:@"FG PROBE minimiz %@ enum failed", className];
+        }
+    }
+    // Plausible setter/getter names (guesses from convention, not
+    // verified symbols). respondsToSelector: only — never called.
+    NSArray<NSString *> *guesses = @[
+        @"setTabBarMinimized:", @"setTabBarMinimized:animated:",
+        @"tabBarMinimized", @"isTabBarMinimized",
+        @"setMinimized:", @"minimized",
+        @"_setTabBarMinimized:", @"_setMinimized:",
+    ];
+    BOOL anyResponds = NO;
+    NSMutableString *tabsLine = [NSMutableString stringWithString:@"FG PROBE minimiz respond tabs"];
+    for (NSString *g in guesses) {
+        SEL sel = NSSelectorFromString(g);
+        BOOL r = sel && [tabs respondsToSelector:sel];
+        if (r) anyResponds = YES;
+        [tabsLine appendFormat:@" %@=%d", g, (int)r];
+    }
+    [self diagLog:@"%@", tabsLine];
+    NSMutableString *barLine = [NSMutableString stringWithString:@"FG PROBE minimiz respond tabBar"];
+    UITabBar *bar = tabs.tabBar;
+    for (NSString *g in guesses) {
+        SEL sel = NSSelectorFromString(g);
+        BOOL r = bar && sel && [bar respondsToSelector:sel];
+        if (r) anyResponds = YES;
+        [barLine appendFormat:@" %@=%d", g, (int)r];
+    }
+    [self diagLog:@"%@", barLine];
+    // The minimise-behaviour property itself (expected to exist).
+    BOOL getterExists = [tabs respondsToSelector:NSSelectorFromString(@"tabBarMinimizeBehavior")];
+    BOOL setterExists = [tabs respondsToSelector:NSSelectorFromString(@"setTabBarMinimizeBehavior:")];
+    [self diagLog:@"FG PROBE minimiz behavior getter=%d setter=%d",
+        (int)getterExists, (int)setterExists];
+    if (!anyMethod && !anyResponds) {
+        [self diagLog:@"FG PROBE minimiz none"];
+    }
+}
+
+/// Probe 3 (trait-override setter presence): respondsToSelector:
+/// for the three UIMutableTraits setters on the accessory
+/// container's traitOverrides, plus trait readability. Once per
+/// launch. READ-ONLY: the setters are never invoked in this build
+/// (they appear only inside respondsToSelector: checks).
+- (void)probeTraitCapability {
+    if (![NSThread isMainThread]) return;
+    if (![self refreshTabBarController]) {
+        [self diagLog:@"FG PROBE cap no tabs"];
+        return;
+    }
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !tabs.view) {
+        [self diagLog:@"FG PROBE cap no tabs"];
+        return;
+    }
+    NSInteger remaining = 3000;
+    UIView *container = [self probeAccessoryContainerInView:tabs.view remaining:&remaining];
+    if (!container) {
+        [self diagLog:@"FG PROBE cap no container"];
+        return;
+    }
+    id overrides = ProbeTraitOverridesForView(container);
+    BOOL setEnv = overrides && [overrides respondsToSelector:NSSelectorFromString(@"setTabAccessoryEnvironment:")];
+    BOOL setInt = overrides && [overrides respondsToSelector:NSSelectorFromString(@"setNSIntegerValue:forTrait:")];
+    BOOL remove = overrides && [overrides respondsToSelector:NSSelectorFromString(@"removeTrait:")];
+    id traits = container.traitCollection;
+    BOOL readTrait = traits && [traits respondsToSelector:NSSelectorFromString(@"tabAccessoryEnvironment")];
+    [self diagLog:@"FG PROBE cap setEnv=%d setInt=%d remove=%d readTrait=%d overrides=%d",
+        (int)setEnv, (int)setInt, (int)remove, (int)readTrait, (int)(overrides != nil)];
+}
+
+/// Probe 2 (native trait + frames): on the 1s heartbeat, when the
+/// style is scroll-collapse + portrait and no sheet is presented,
+/// read the accessory container's trait + frames and the platter
+/// config. Change-only: logs the first reading, then only when
+/// the trait or the config changed — so a healthy run stays quiet
+/// and the native flip (expanded -> minimised) is captured.
+/// READ-ONLY: nothing is set, moved, or hidden.
+- (void)probeTraitHeartbeat {
+    if (![NSThread isMainThread]) return;
+    if (!self.enabled) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface]) return;
+    if (![self refreshTabBarController]) return;
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !tabs.view) return;
+    if (tabs.presentedViewController) return; // sheet open: skip
+    NSInteger remaining = 3000;
+    UIView *container = [self probeAccessoryContainerInView:tabs.view remaining:&remaining];
+    if (!container) {
+        if (!self.probeTraitNoContainerLogged) {
+            self.probeTraitNoContainerLogged = YES;
+            [self diagLog:@"FG PROBE trait no container"];
+        }
+        return;
+    }
+    self.probeTraitNoContainerLogged = NO;
+    NSInteger trait = ProbeTabAccessoryEnvironmentForView(container);
+    UIView *gfx = [self probeGraphicsViewInContainer:container];
+    CGRect accFrame = [self untransformedFrameOfView:container inContainer:tabs.view];
+    CGRect gfxFrame = gfx ? [self untransformedFrameOfView:gfx inContainer:tabs.view] : CGRectZero;
+    NSInteger cfg = [self probePlatterConfigForTabs:tabs];
+    NSString *cfgName = (cfg == 1) ? @"min" : (cfg == 2) ? @"exp" : @"?";
+    if (!self.probeTraitKnown || trait != self.probeLastTrait || cfg != self.probeLastPlatterConfig) {
+        [self diagLog:@"FG PROBE trait trait=%ld cfg=%@ acc=%.0fx%.0f@%.0f,%.0f gfx=%.0fx%.0f@%.0f,%.0f",
+            (long)trait, cfgName,
+            accFrame.size.width, accFrame.size.height, accFrame.origin.x, accFrame.origin.y,
+            gfxFrame.size.width, gfxFrame.size.height, gfxFrame.origin.x, gfxFrame.origin.y];
+        self.probeTraitKnown = YES;
+        self.probeLastTrait = trait;
+        self.probeLastPlatterConfig = cfg;
+    }
+}
+
+/// Read-only recursive finder: the accessory container
+/// (_UITabAccessoryContainer) under tabs.view. Skips UIScrollView
+/// subtrees like the DUMP walk, so the content list cannot hide it.
+- (UIView *)probeAccessoryContainerInView:(UIView *)view remaining:(NSInteger *)remaining {
+    if (!view || *remaining <= 0) return nil;
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0) return nil;
+        (*remaining)--;
+        if ([sub isKindOfClass:[UIScrollView class]]) continue;
+        if ([NSStringFromClass([sub class]) hasSuffix:@"_UITabAccessoryContainer"]) return sub;
+        UIView *deeper = [self probeAccessoryContainerInView:sub remaining:remaining];
+        if (deeper) return deeper;
+    }
+    return nil;
+}
+
+/// Read-only: the SwiftUI graphics view inside the accessory
+/// container (class suffix _UIGraphicsView).
+- (UIView *)probeGraphicsViewInContainer:(UIView *)container {
+    if (!container) return nil;
+    NSInteger remaining = 300;
+    return [self probeGraphicsViewInView:container remaining:&remaining];
+}
+
+- (UIView *)probeGraphicsViewInView:(UIView *)view remaining:(NSInteger *)remaining {
+    if (!view || *remaining <= 0) return nil;
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0) return nil;
+        (*remaining)--;
+        if ([NSStringFromClass([sub class]) hasSuffix:@"_UIGraphicsView"]) return sub;
+        UIView *deeper = [self probeGraphicsViewInView:sub remaining:remaining];
+        if (deeper) return deeper;
+    }
+    return nil;
+}
+
+/// Read-only platter config for the probe tag: 1 = minimised
+/// (item platter hidden, compact platter shown), 2 = expanded
+/// (item shown, compact hidden), 0 = unknown / indeterminate.
+- (NSInteger)probePlatterConfigForTabs:(UITabBarController *)tabs {
+    if (!tabs || !tabs.view) return 0;
+    UIView *item = nil, *compact = nil;
+    NSInteger remaining = 3000;
+    [self probeFindPlattersInView:tabs.view remaining:&remaining itemPlatter:&item compactPlatter:&compact];
+    if (!item || !compact) return 0;
+    if (item.hidden && !compact.hidden) return 1;
+    if (!item.hidden && compact.hidden) return 2;
+    return 0;
+}
+
+- (void)probeFindPlattersInView:(UIView *)view remaining:(NSInteger *)remaining itemPlatter:(UIView **)itemPlatter compactPlatter:(UIView **)compactPlatter {
+    if (!view || *remaining <= 0) return;
+    if (*itemPlatter && *compactPlatter) return;
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0) return;
+        if (*itemPlatter && *compactPlatter) return;
+        (*remaining)--;
+        if ([sub isKindOfClass:[UIScrollView class]]) continue;
+        NSString *name = NSStringFromClass([sub class]);
+        if (!*itemPlatter && [name hasSuffix:@"_UITabBarItemPlatterView"]) {
+            *itemPlatter = sub;
+        } else if (!*compactPlatter && [name hasSuffix:@"_UITabBarPlatterView"]) {
+            *compactPlatter = sub;
+        }
+        [self probeFindPlattersInView:sub remaining:remaining itemPlatter:itemPlatter compactPlatter:compactPlatter];
     }
 }
 
