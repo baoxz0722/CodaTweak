@@ -2036,6 +2036,25 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, weak) UIView *scrollCollapseKeepHiddenAccessory;
 @property (nonatomic, assign) BOOL scrollCollapseKeepHiddenReassertRetryPending;
 @property (nonatomic, assign) BOOL scrollCollapseKeepHiddenReassertIsRetry;
+// v1.30 scroll pill: plugin-drawn compact player shown ONLY
+// during the keep-collapsed hold, at the native inline position
+// to the RIGHT of the 48x48 compact capsule (which must stay
+// visible and tappable — the pill never overlaps it). The real
+// accessory is hidden (alpha 0, interaction off) while the pill
+// shows; the exact alpha/interaction we changed are remembered
+// so restore is exact. scrollPillLastFailure bounds failure
+// logging to one line per distinct failure (change-only).
+@property (nonatomic, strong) UIVisualEffectView *scrollPill;
+@property (nonatomic, weak) UIView *scrollPillContent;
+@property (nonatomic, weak) UIImageView *scrollPillCover;
+@property (nonatomic, weak) CodaMarqueeLabel *scrollPillTitle;
+@property (nonatomic, weak) CodaMarqueeLabel *scrollPillSubtitle;
+@property (nonatomic, weak) UIButton *scrollPillPlayPause;
+@property (nonatomic, weak) UIView *scrollPillHiddenAccessory;
+@property (nonatomic, assign) CGFloat scrollPillHiddenAccessoryAlpha;
+@property (nonatomic, assign) BOOL scrollPillHiddenAccessoryInteraction;
+@property (nonatomic, assign) BOOL scrollPillAccessoryHiddenByUs;
+@property (nonatomic, copy) NSString *scrollPillLastFailure;
 // v1.26 (thirteenth pass): diagnostic-log switch (settings page).
 // NO by default (v1.26 release: default OFF). When NO, diagLog:
 // records nothing new; the existing lines stay until the user
@@ -2191,6 +2210,24 @@ static NSString *CodaShortClassName(Class cls) {
 - (BOOL)applyKeepCollapsedMinimisedStateWithTabs:(UITabBarController *)tabs scroll:(UIScrollView *)scroll offY:(CGFloat)offY;
 - (void)restoreKeepCollapsedExpandedStateWithTabs:(UITabBarController *)tabs offY:(CGFloat)offY peakY:(CGFloat)peakY reason:(NSString *)reason;
 - (void)reassertKeepCollapsedMinimisedStateWithTabs:(UITabBarController *)tabs;
+// v1.30 scroll pill (defined with the hold code below; the tap
+// chain / playback helpers are defined further down the file).
+- (BOOL)scrollPillVisible;
+- (void)showScrollPillWithTabs:(UITabBarController *)tabs compactPlatter:(UIView *)compactPlatter accessory:(UIView *)accessory reason:(NSString *)reason;
+- (void)hideScrollPillWithReason:(NSString *)reason;
+- (void)maintainScrollPillWithTabs:(UITabBarController *)tabs compactPlatter:(UIView *)compactPlatter accessory:(UIView *)accessory;
+- (void)refreshScrollPillNowPlaying;
+- (BOOL)openNowPlayingViaPublisherSend;
+- (void)openNowPlayingAtPoint:(CGPoint)pointInWindow;
+- (BOOL)isShowNowPlayingFlagSet;
+- (void)swipeTrackLeft:(BOOL)left;
+- (void)performPlayerAction:(NSInteger)action;
+- (NSString *)subtitleForArtist:(NSString *)artist album:(NSString *)album;
+- (void)setPlayPauseButtonPlaying:(BOOL)playing;
+- (UIView *)locateAccessoryInView:(UIView *)container;
+- (UIView *)locateAccessoryByGeometryInView:(UIView *)container;
+- (void)setScrollPillPlayPausePlaying:(BOOL)playing;
+- (BOOL)isPlatterView:(UIView *)view;
 - (void)foregroundAutoTapCurrentTab;
 - (void)collectTabButtonsInView:(UIView *)view into:(NSMutableArray<UIControl *> *)out remaining:(NSInteger *)remaining;
 - (BOOL)isPortraitInterface;
@@ -2668,6 +2705,20 @@ static NSString *CodaShortClassName(Class cls) {
     BOOL portrait = [self isPortraitInterface];
     self.lastKnownPortrait = portrait;
     self.orientationKnown = YES;
+    // v1.30 scroll pill: leaving scroll-collapse (or portrait)
+    // releases the hold at once — platters restored, pill hidden,
+    // real accessory restored — instead of waiting up to 1s for
+    // the heartbeat, so the pill can never overlap the Safari
+    // bar or the landscape bar. No-op when no hold is active
+    // (the rotation path restores first and clears the flag).
+    if ((!portrait || ![style isEqualToString:kStyleScrollCollapse]) &&
+        self.scrollCollapseKeepHidden && self.tabBarController) {
+        UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+        CGFloat offY = scroll ? scroll.contentOffset.y : 0.0;
+        [self restoreKeepCollapsedExpandedStateWithTabs:self.tabBarController offY:offY peakY:self.scrollCollapseKeepHiddenPeakY reason:@"style/orientation"];
+    } else if (![style isEqualToString:kStyleScrollCollapse] && [self scrollPillVisible]) {
+        [self hideScrollPillWithReason:@"style-leak"];
+    }
     if (!portrait) {
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
@@ -3065,6 +3116,11 @@ static NSString *CodaShortClassName(Class cls) {
         accBefore.size.width, accBefore.size.height, accBefore.origin.y,
         accAfter.size.width, accAfter.size.height, accAfter.origin.y,
         (int)accInWrap];
+    // v1.30 scroll pill: platters held; now hide the real (full)
+    // mini player and show our compact pill inline, right of the
+    // compact capsule. Failure here never undoes the platter
+    // hold — the capsule stays held either way (logged inside).
+    [self showScrollPillWithTabs:tabs compactPlatter:compactPlatter accessory:accessory reason:@"hold"];
     return YES;
 }
 
@@ -3077,6 +3133,10 @@ static NSString *CodaShortClassName(Class cls) {
 /// ("scroll-up", "top", "no-scroll", "style/orientation",
 /// "rotation"). Main thread only.
 - (void)restoreKeepCollapsedExpandedStateWithTabs:(UITabBarController *)tabs offY:(CGFloat)offY peakY:(CGFloat)peakY reason:(NSString *)reason {
+    // v1.30 scroll pill: clearing the hold always clears the
+    // pill and restores the real accessory exactly (alpha +
+    // interaction as found). Idempotent when no pill is up.
+    [self hideScrollPillWithReason:reason];
     UIView *itemPlatter = nil, *compactPlatter = nil, *wrapper = nil, *accessory = nil;
     [self keepCollapsedBottomViewsForTabs:tabs itemPlatter:&itemPlatter compactPlatter:&compactPlatter wrapper:&wrapper accessory:&accessory];
     BOOL itemBefore = itemPlatter ? itemPlatter.hidden : NO;
@@ -3160,6 +3220,583 @@ static NSString *CodaShortClassName(Class cls) {
     if (drifted) {
         [self diagLog:@"FG KC2 reassert %@", what];
     }
+    // v1.30 scroll pill: heartbeat drift repair — pill hidden
+    // or real accessory visible/interactive again while holding
+    // (and no modal up) re-applies; a modal up hides the pill
+    // and restores the accessory until dismissal. Change-only
+    // logging inside, so a healthy hold stays quiet. Also the
+    // 1s state sync (cover/title/play) for the pill.
+    [self maintainScrollPillWithTabs:tabs compactPlatter:compactPlatter accessory:accessory];
+}
+
+
+#pragma mark - Scroll pill (v1.30 plugin-drawn compact player)
+
+/// v1.30 scroll pill: during the keep-collapsed hold the native
+/// minimise state cannot be driven (the trait reads 0 in both
+/// states and the private minimised setter is approval-gated —
+/// both proven on device), so the real mini player stays FULL
+/// at the expanded position while the platters hold the capsule.
+/// The pill closes that gap visually: hide the real accessory
+/// and draw our own compact player (cover + title/subtitle +
+/// play/pause, no prev/next) at the measured native inline
+/// rect, RIGHT of the 48x48 compact capsule. HARD RULE: the
+/// left compact capsule stays visible and tappable for the
+/// whole hold — the pill is positioned from the capsule's own
+/// frame with the measured 21pt gap, a non-overlap guard shifts
+/// / shrinks the PILL (never the capsule) on any width, and the
+/// show log carries both frames plus overlap= so non-overlap
+/// is verifiable from the log alone. Content, glass, marquee,
+/// optimistic play/pause, swipe slide and the publisher-send
+/// tap all reuse the Safari capsule machinery. The pill exists
+/// ONLY in the scroll-collapse hold: every hold-clearing path
+/// hides it and restores the real accessory exactly, a modal
+/// presentation suspends it until dismissal, and the heartbeat
+/// repairs drift. Safari style and landscape never see it.
+
+- (BOOL)scrollPillVisible {
+    return self.scrollPill && self.scrollPill.superview &&
+           !self.scrollPill.hidden && self.scrollPill.alpha > 0.01;
+}
+
+/// Build the pill once (frame-based, added to tabs.view on
+/// show): glass capsule, cover, title/subtitle marquees,
+/// play/pause — the Safari middle capsule's content at the
+/// native compact size. Tap opens Now Playing, horizontal pan
+/// changes track; NO swipe-up (scroll-collapse has none).
+- (void)buildScrollPillIfNeeded {
+    if (self.scrollPill) return;
+    UIVisualEffectView *pill =
+        [[UIVisualEffectView alloc] initWithEffect:CodaGlassEffect()];
+    pill.layer.cornerRadius = 24.0;
+    pill.layer.masksToBounds = YES;
+    pill.layer.borderWidth = 0.5;
+    pill.layer.borderColor = [UIColor separatorColor].CGColor;
+    self.scrollPill = pill;
+
+    UIView *content = [[UIView alloc] init];
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [pill.contentView addSubview:content];
+    [NSLayoutConstraint activateConstraints:@[
+        [content.leadingAnchor constraintEqualToAnchor:pill.contentView.leadingAnchor constant:8],
+        [content.trailingAnchor constraintEqualToAnchor:pill.contentView.trailingAnchor constant:-8],
+        [content.topAnchor constraintEqualToAnchor:pill.contentView.topAnchor constant:3],
+        [content.bottomAnchor constraintEqualToAnchor:pill.contentView.bottomAnchor constant:-3],
+    ]];
+    self.scrollPillContent = content;
+
+    UIImageView *cover = [[UIImageView alloc] init];
+    cover.translatesAutoresizingMaskIntoConstraints = NO;
+    cover.contentMode = UIViewContentModeScaleAspectFill;
+    cover.clipsToBounds = YES;
+    cover.layer.cornerRadius = 6;
+    cover.backgroundColor = [UIColor tertiarySystemFillColor];
+    self.scrollPillCover = cover;
+    [content addSubview:cover];
+
+    CodaMarqueeLabel *title = [[CodaMarqueeLabel alloc]
+        initWithFont:[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]
+           textColor:[UIColor labelColor]];
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    title.text = @"未在播放";
+    self.scrollPillTitle = title;
+
+    CodaMarqueeLabel *subtitle = [[CodaMarqueeLabel alloc]
+        initWithFont:[UIFont systemFontOfSize:11 weight:UIFontWeightRegular]
+           textColor:[UIColor secondaryLabelColor]];
+    subtitle.translatesAutoresizingMaskIntoConstraints = NO;
+    subtitle.text = @"Coda";
+    self.scrollPillSubtitle = subtitle;
+
+    UIView *texts = [[UIView alloc] init];
+    texts.translatesAutoresizingMaskIntoConstraints = NO;
+    [texts addSubview:title];
+    [texts addSubview:subtitle];
+    [NSLayoutConstraint activateConstraints:@[
+        [title.leadingAnchor constraintEqualToAnchor:texts.leadingAnchor],
+        [title.trailingAnchor constraintEqualToAnchor:texts.trailingAnchor],
+        [title.topAnchor constraintEqualToAnchor:texts.topAnchor],
+        [subtitle.leadingAnchor constraintEqualToAnchor:texts.leadingAnchor],
+        [subtitle.trailingAnchor constraintEqualToAnchor:texts.trailingAnchor],
+        [subtitle.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:1],
+        [subtitle.bottomAnchor constraintEqualToAnchor:texts.bottomAnchor],
+        [title.heightAnchor constraintEqualToConstant:19],
+        [subtitle.heightAnchor constraintEqualToConstant:14],
+    ]];
+    [content addSubview:texts];
+
+    UIButton *playPause = [UIButton buttonWithType:UIButtonTypeSystem];
+    playPause.translatesAutoresizingMaskIntoConstraints = NO;
+    [playPause setImage:[UIImage systemImageNamed:@"play.fill"] forState:UIControlStateNormal];
+    playPause.tintColor = [UIColor labelColor];
+    [playPause addTarget:self action:@selector(scrollPillPlayPauseTapped:)
+        forControlEvents:UIControlEventTouchUpInside];
+    [playPause setContentHuggingPriority:UILayoutPriorityRequired
+                                 forAxis:UILayoutConstraintAxisHorizontal];
+    self.scrollPillPlayPause = playPause;
+    [content addSubview:playPause];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [cover.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [cover.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+        [cover.widthAnchor constraintEqualToConstant:kCoverSize],
+        [cover.heightAnchor constraintEqualToConstant:kCoverSize],
+
+        [texts.leadingAnchor constraintEqualToAnchor:cover.trailingAnchor constant:8],
+        [texts.trailingAnchor constraintEqualToAnchor:playPause.leadingAnchor constant:-8],
+        [texts.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+
+        [playPause.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+        [playPause.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+        [playPause.widthAnchor constraintEqualToConstant:36],
+        [playPause.heightAnchor constraintEqualToConstant:36],
+    ]];
+
+    UIPanGestureRecognizer *pan =
+        [[UIPanGestureRecognizer alloc] initWithTarget:self
+                                                action:@selector(handleScrollPillPan:)];
+    pan.delegate = self;
+    [pill addGestureRecognizer:pan];
+    UITapGestureRecognizer *tap =
+        [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                action:@selector(handleScrollPillTap:)];
+    tap.delegate = self;
+    // A swipe must never also open Now Playing: the tap waits
+    // for the pan to fail (a still finger fails it on lift).
+    [tap requireGestureRecognizerToFail:pan];
+    [pill addGestureRecognizer:tap];
+}
+
+/// Change-only failure log: one line per distinct failure, so a
+/// heartbeat retry loop cannot flood the 120-line ring.
+- (void)scrollPillLogFailure:(NSString *)failure {
+    if ([failure isEqualToString:self.scrollPillLastFailure]) return;
+    self.scrollPillLastFailure = failure;
+    [self diagLog:@"FG PILL failed %@", failure];
+}
+
+/// Show (or re-assert) the pill for the hold. Resolves the real
+/// accessory (the KC finder's _UITabAccessoryContainer first,
+/// then the existing modal-containment-guarded locators),
+/// validates it (in tabs.view, not ours, not a platter, never
+/// inside the presented modal — the volume-slider lesson),
+/// derives the pill frame from the compact capsule frame, hides
+/// the accessory exactly, and shows the pill above the tab-bar
+/// row but inside tabs.view (below any presented modal, which
+/// also suspends the pill via maintain). Any failure keeps the
+/// KC3 capsule hold only and logs why — nothing is hidden
+/// blindly. Idempotent: the heartbeat calls this every tick
+/// while holding; only transitions/drift log, and the metadata
+/// refresh runs every call (the 1s state sync).
+- (void)showScrollPillWithTabs:(UITabBarController *)tabs compactPlatter:(UIView *)compactPlatter accessory:(UIView *)accessory reason:(NSString *)reason {
+    if (!tabs || !tabs.view || !tabs.tabBar) {
+        [self scrollPillLogFailure:@"no-tabs"];
+        return;
+    }
+    if (tabs.presentedViewController) {
+        // Modal up: the pill must not float over it. Suspend
+        // (hide + restore accessory); dismissal re-shows via
+        // the heartbeat / page-appearance maintain.
+        if ([self scrollPillVisible] || self.scrollPillAccessoryHiddenByUs) {
+            [self hideScrollPillWithReason:@"modal"];
+        }
+        return;
+    }
+    UIView *acc = accessory;
+    if (acc && (![self isView:acc descendantOfView:tabs.view] ||
+                [self isPluginOwnedView:acc] || [self isPlatterView:acc] ||
+                acc == tabs.tabBar)) {
+        acc = nil;
+    }
+    if (!acc) acc = [self locateAccessoryInView:tabs.view];
+    if (!acc) acc = [self locateAccessoryByGeometryInView:tabs.view];
+    if (!acc || [self isPluginOwnedView:acc] || [self isPlatterView:acc] ||
+        acc == tabs.tabBar || ![self isView:acc descendantOfView:tabs.view]) {
+        [self scrollPillLogFailure:[NSString stringWithFormat:@"no-accessory reason=%@", reason]];
+        return;
+    }
+    if ([self isInPresentedViewController:acc]) {
+        [self scrollPillLogFailure:[NSString stringWithFormat:@"accessory-in-modal %@ reason=%@",
+            NSStringFromClass([acc class]), reason]];
+        return;
+    }
+
+    // Geometry in tabs.view coordinates (untransformed, the
+    // same frames the DUMP logs). Measured native minimised on
+    // a 420-wide screen: capsule 48x48@y=836, pill 302x48@90,836
+    // (21pt gap, 28pt right margin), tab bar 420x83@y=829.
+    CGRect capsuleFrame = compactPlatter
+        ? [self untransformedFrameOfView:compactPlatter inContainer:tabs.view]
+        : CGRectZero;
+    CGRect tabBarFrame = [self untransformedFrameOfView:tabs.tabBar inContainer:tabs.view];
+    CGFloat tabsWidth = tabs.view.bounds.size.width;
+    BOOL capsuleValid = compactPlatter &&
+        capsuleFrame.size.width >= 30.0 && capsuleFrame.size.height >= 30.0 &&
+        CGRectGetMaxX(capsuleFrame) < tabsWidth;
+    CGRect pillFrame;
+    NSString *source = nil;
+    if (capsuleValid) {
+        CGFloat x = CGRectGetMaxX(capsuleFrame) + 21.0;
+        pillFrame = CGRectMake(x, CGRectGetMinY(capsuleFrame),
+                               CGRectGetMaxX(tabBarFrame) - x - 28.0,
+                               capsuleFrame.size.height);
+        source = @"capsule";
+    } else {
+        CGFloat scale = tabsWidth > 0 ? tabsWidth / 420.0 : 1.0;
+        CGFloat y = CGRectGetHeight(tabBarFrame) > 0
+            ? CGRectGetMaxY(tabBarFrame) - 28.0 - 48.0
+            : tabs.view.bounds.size.height - 76.0;
+        pillFrame = CGRectMake(90.0 * scale, y, 302.0 * scale, 48.0);
+        source = @"fallback";
+    }
+    // HARD non-overlap guard: the left compact capsule stays
+    // visible and tappable — shrink/shift the pill, never the
+    // capsule. Keep at least an 8pt gap; if the pill would get
+    // too narrow, give back right margin before width.
+    if (capsuleValid && CGRectGetMinX(pillFrame) < CGRectGetMaxX(capsuleFrame) + 8.0) {
+        CGFloat shift = (CGRectGetMaxX(capsuleFrame) + 8.0) - CGRectGetMinX(pillFrame);
+        pillFrame.origin.x += shift;
+        pillFrame.size.width -= shift;
+    }
+    if (pillFrame.size.width < 160.0) {
+        pillFrame.size.width = CGRectGetMaxX(tabBarFrame) - CGRectGetMinX(pillFrame) - 12.0;
+    }
+    if (pillFrame.size.width < 120.0 || pillFrame.size.height < 36.0) {
+        [self scrollPillLogFailure:[NSString stringWithFormat:@"geometry pill=%.0fx%.0f@%.0f,%.0f capsule=%.0fx%.0f@%.0f,%.0f reason=%@",
+            pillFrame.size.width, pillFrame.size.height,
+            pillFrame.origin.x, pillFrame.origin.y,
+            capsuleFrame.size.width, capsuleFrame.size.height,
+            capsuleFrame.origin.x, capsuleFrame.origin.y, reason]];
+        return;
+    }
+    BOOL overlapsCapsule = capsuleValid && CGRectIntersectsRect(pillFrame, capsuleFrame);
+
+    // Hide the real accessory exactly. A different accessory
+    // than the one we hid (SwiftUI rebuilt it) restores the old
+    // one first, then records the new one's exact state.
+    BOOL accChanged = NO;
+    if (self.scrollPillAccessoryHiddenByUs &&
+        self.scrollPillHiddenAccessory && self.scrollPillHiddenAccessory != acc) {
+        self.scrollPillHiddenAccessory.alpha = self.scrollPillHiddenAccessoryAlpha;
+        self.scrollPillHiddenAccessory.userInteractionEnabled =
+            self.scrollPillHiddenAccessoryInteraction;
+        self.scrollPillAccessoryHiddenByUs = NO;
+        self.scrollPillHiddenAccessory = nil;
+        accChanged = YES;
+    }
+    if (!self.scrollPillAccessoryHiddenByUs) {
+        self.scrollPillHiddenAccessory = acc;
+        self.scrollPillHiddenAccessoryAlpha = acc.alpha;
+        self.scrollPillHiddenAccessoryInteraction = acc.userInteractionEnabled;
+        self.scrollPillAccessoryHiddenByUs = YES;
+        accChanged = YES;
+    }
+    CGFloat alphaBefore = acc.alpha;
+    BOOL interactionBefore = acc.userInteractionEnabled;
+    if (acc.alpha != 0.0) { acc.alpha = 0.0; accChanged = YES; }
+    if (acc.userInteractionEnabled) { acc.userInteractionEnabled = NO; accChanged = YES; }
+
+    [self buildScrollPillIfNeeded];
+    BOOL wasVisible = [self scrollPillVisible];
+    CGRect oldFrame = self.scrollPill.frame;
+    if (self.scrollPill.superview != tabs.view) {
+        [tabs.view addSubview:self.scrollPill];
+    }
+    self.scrollPill.frame = pillFrame;
+    self.scrollPill.hidden = NO;
+    self.scrollPill.alpha = 1.0;
+    // Above the tab-bar row content; still inside tabs.view, so
+    // a presented modal (its own window-level container) covers
+    // it — and maintain suspends it while a modal is up anyway.
+    // Non-overlap with the capsule keeps the capsule tappable
+    // even though the pill is frontmost in its own rect.
+    [tabs.view bringSubviewToFront:self.scrollPill];
+    self.scrollPillLastFailure = nil;
+
+    BOOL frameChanged = fabs(oldFrame.origin.x - pillFrame.origin.x) > 0.5 ||
+                        fabs(oldFrame.origin.y - pillFrame.origin.y) > 0.5 ||
+                        fabs(oldFrame.size.width - pillFrame.size.width) > 0.5 ||
+                        fabs(oldFrame.size.height - pillFrame.size.height) > 0.5;
+    if (!wasVisible || frameChanged || accChanged) {
+        [self diagLog:@"FG PILL show %@ pill=%.0fx%.0f@%.0f,%.0f capsule=%.0fx%.0f@%.0f,%.0f tabBar=%.0fx%.0f@%.0f,%.0f src=%@ overlap=%d acc=%@ %.0fx%.0f@%.0f alpha=%.1f->%.1f inter=%d->%d",
+            reason,
+            pillFrame.size.width, pillFrame.size.height,
+            pillFrame.origin.x, pillFrame.origin.y,
+            capsuleFrame.size.width, capsuleFrame.size.height,
+            capsuleFrame.origin.x, capsuleFrame.origin.y,
+            tabBarFrame.size.width, tabBarFrame.size.height,
+            tabBarFrame.origin.x, tabBarFrame.origin.y,
+            source, (int)overlapsCapsule,
+            NSStringFromClass([acc class]),
+            acc.bounds.size.width, acc.bounds.size.height,
+            [self untransformedFrameOfView:acc inContainer:tabs.view].origin.y,
+            alphaBefore, acc.alpha,
+            (int)interactionBefore, (int)acc.userInteractionEnabled];
+    }
+    [self refreshScrollPillNowPlaying];
+}
+
+/// Hide the pill and restore the real accessory exactly (alpha
+/// + interaction as found). Idempotent; logs only when
+/// something actually changed. The pill view itself is kept
+/// (hidden) for reuse — the locators and the chrome sweep skip
+/// it, and the leak guards keep it hidden outside the hold.
+- (void)hideScrollPillWithReason:(NSString *)reason {
+    BOOL wasVisible = [self scrollPillVisible];
+    UIView *acc = self.scrollPillHiddenAccessory;
+    CGFloat alphaBefore = acc ? acc.alpha : -1.0;
+    BOOL interactionBefore = acc ? acc.userInteractionEnabled : NO;
+    BOOL accRestored = NO;
+    if (self.scrollPill) self.scrollPill.hidden = YES;
+    if (self.scrollPillAccessoryHiddenByUs && acc) {
+        acc.alpha = self.scrollPillHiddenAccessoryAlpha;
+        acc.userInteractionEnabled = self.scrollPillHiddenAccessoryInteraction;
+        accRestored = YES;
+    }
+    self.scrollPillAccessoryHiddenByUs = NO;
+    self.scrollPillHiddenAccessory = nil;
+    self.scrollPillLastFailure = nil;
+    if (wasVisible || accRestored) {
+        [self diagLog:@"FG PILL hide %@ acc=%@ alpha=%.1f->%.1f inter=%d->%d",
+            reason, acc ? NSStringFromClass([acc class]) : @"-",
+            alphaBefore, acc ? acc.alpha : -1.0,
+            (int)interactionBefore, (int)(acc ? acc.userInteractionEnabled : NO)];
+    }
+}
+
+/// Heartbeat pill maintenance (from the KC reassert): modal up
+/// suspends, no hold leaks nothing, otherwise re-assert the
+/// show (drift repair + 1s metadata sync, change-only logs).
+- (void)maintainScrollPillWithTabs:(UITabBarController *)tabs compactPlatter:(UIView *)compactPlatter accessory:(UIView *)accessory {
+    if (!self.scrollCollapseKeepHidden) {
+        if ([self scrollPillVisible] || self.scrollPillAccessoryHiddenByUs) {
+            [self hideScrollPillWithReason:@"no-hold"];
+        }
+        return;
+    }
+    if (tabs.presentedViewController) {
+        if ([self scrollPillVisible] || self.scrollPillAccessoryHiddenByUs) {
+            [self hideScrollPillWithReason:@"modal"];
+        }
+        return;
+    }
+    BOOL wasVisible = [self scrollPillVisible];
+    UIView *acc = self.scrollPillHiddenAccessory;
+    BOOL accDrifted = self.scrollPillAccessoryHiddenByUs && acc &&
+                      (acc.alpha != 0.0 || acc.userInteractionEnabled);
+    [self showScrollPillWithTabs:tabs compactPlatter:compactPlatter
+                       accessory:accessory reason:@"reassert"];
+    if (!wasVisible && [self scrollPillVisible]) {
+        [self diagLog:@"FG PILL repair pill-was-hidden"];
+    } else if (accDrifted) {
+        [self diagLog:@"FG PILL repair accessory-drifted"];
+    }
+}
+
+/// Pill metadata sync — refreshNowPlaying's logic adapted to
+/// the pill (that method early-returns without the Safari
+/// barHost, which does not exist in scroll-collapse). Same
+/// source (MPNowPlayingInfoCenter), same stale-rate guard,
+/// same optimistic play/pause grace, same swipe slide on the
+/// pill content. Called on show, every heartbeat while
+/// holding, and after pill actions.
+- (void)refreshScrollPillNowPlaying {
+    if (!self.scrollPill) return;
+    NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+    NSString *title = info[MPMediaItemPropertyTitle];
+    if (title.length == 0) title = @"未在播放";
+    NSString *artist = info[MPMediaItemPropertyArtist];
+    NSString *album = info[MPMediaItemPropertyAlbumTitle];
+    NSString *subtitle = [self subtitleForArtist:artist album:album];
+
+    BOOL trackChanged = ![title isEqualToString:self.lastTrackTitle ?: @""];
+    BOOL slide = NO;
+    BOOL slideLeft = self.slideNext;
+    if (self.slidePending) {
+        if (trackChanged) {
+            slide = YES;
+            self.slidePending = NO;
+            self.slidePendingSince = nil;
+        } else {
+            NSTimeInterval waited = self.slidePendingSince ?
+                [[NSDate date] timeIntervalSinceDate:self.slidePendingSince] : 0;
+            if (waited > kSlidePendingTimeout) {
+                self.slidePending = NO;
+                self.slidePendingSince = nil;
+                [self diagLog:@"FG PILL slide timeout (no new title in %.1fs)", waited];
+            }
+        }
+    }
+    self.lastTrackTitle = title;
+
+    void (^applyText)(void) = ^{
+        self.scrollPillTitle.text = title;
+        self.scrollPillSubtitle.text = subtitle;
+    };
+
+    if (slide && self.scrollPillContent) {
+        UIView *content = self.scrollPillContent;
+        UIView *snap = [content snapshotViewAfterScreenUpdates:NO];
+        if (snap) {
+            snap.frame = content.frame;
+            [content.superview addSubview:snap];
+            applyText();
+            CGFloat w = content.bounds.size.width;
+            CGFloat dir = slideLeft ? 1.0 : -1.0;
+            content.transform = CGAffineTransformMakeTranslation(dir * w, 0);
+            content.alpha = 0;
+            [UIView animateWithDuration:0.3 delay:0
+                                options:UIViewAnimationOptionCurveEaseInOut
+                             animations:^{
+                snap.transform = CGAffineTransformMakeTranslation(-dir * w, 0);
+                snap.alpha = 0;
+                content.transform = CGAffineTransformIdentity;
+                content.alpha = 1;
+            } completion:^(BOOL finished) {
+                [snap removeFromSuperview];
+            }];
+        } else {
+            applyText();
+        }
+    } else if (trackChanged && self.scrollPillContent) {
+        applyText();
+        self.scrollPillContent.alpha = 0;
+        [UIView animateWithDuration:0.2 animations:^{
+            self.scrollPillContent.alpha = 1;
+        }];
+    } else {
+        applyText();
+    }
+
+    MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
+    if (artwork) {
+        UIImage *image = [artwork imageWithSize:CGSizeMake(60, 60)];
+        if (image) self.scrollPillCover.image = image;
+    } else {
+        self.scrollPillCover.image = nil;
+    }
+
+    NSNumber *rate = info[MPNowPlayingInfoPropertyPlaybackRate];
+    BOOL ratePlaying = rate && [rate doubleValue] > 0.0;
+    NSString *rawTitle = info[MPMediaItemPropertyTitle];
+    BOOL hasRealTitle = rawTitle.length > 0;
+    BOOL playing = NO;
+    if (ratePlaying && hasRealTitle) {
+        BOOL titleChanged = gCodaLastRawTitle != nil &&
+                            ![rawTitle isEqualToString:gCodaLastRawTitle];
+        NSNumber *elapsedNum = info[MPNowPlayingInfoPropertyElapsedPlaybackTime];
+        BOOL elapsedAdvanced = NO;
+        if (elapsedNum) {
+            double elapsed = [elapsedNum doubleValue];
+            if (gCodaLastElapsed >= 0 && elapsed > gCodaLastElapsed) elapsedAdvanced = YES;
+            gCodaLastElapsed = elapsed;
+        }
+        if (titleChanged || elapsedAdvanced) gCodaSeenRealPlayback = YES;
+        playing = gCodaSeenRealPlayback;
+        gCodaLastRawTitle = [rawTitle copy];
+    }
+    BOOL graceActive = self.hasOptimisticPlayPause && self.optimisticPlayPauseTime &&
+        [[NSDate date] timeIntervalSinceDate:self.optimisticPlayPauseTime] < 1.5;
+    if (!graceActive || playing == self.playPauseShowsPlaying) {
+        self.hasOptimisticPlayPause = NO;
+        self.playPauseShowsPlaying = playing;
+        [self setScrollPillPlayPausePlaying:playing];
+        [self setPlayPauseButtonPlaying:playing];
+    }
+}
+
+- (void)setScrollPillPlayPausePlaying:(BOOL)playing {
+    if (!self.scrollPillPlayPause) return;
+    NSString *symbol = playing ? @"pause.fill" : @"play.fill";
+    [self.scrollPillPlayPause setImage:[UIImage systemImageNamed:symbol]
+                              forState:UIControlStateNormal];
+}
+
+/// Pill tap: open Now Playing via the existing publisher-send
+/// path (never starts playback, never changes track); the
+/// existing tap chain is the fallback, exactly as the Safari
+/// capsule tap does it.
+- (void)handleScrollPillTap:(UITapGestureRecognizer *)tap {
+    if (tap.state != UIGestureRecognizerStateEnded) return;
+    if (!self.enabled || !self.tabBarController) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface]) return;
+    if (self.tabBarController.presentedViewController) return;
+    [self diagLog:@"FG PILL tap"];
+    if ([self isShowNowPlayingFlagSet]) {
+        [self diagLog:@"FG PILL tap already open, skip"];
+        return;
+    }
+    if ([self openNowPlayingViaPublisherSend]) {
+        [self diagLog:@"FG PILL tap OK via publisher-send"];
+        [self scheduleNowPlayingVerify];
+        return;
+    }
+    UIWindow *window = self.scrollPill.window ?: [self hostWindow];
+    CGPoint point = window
+        ? [self.scrollPill convertPoint:CGPointMake(CGRectGetMidX(self.scrollPill.bounds),
+                                                    CGRectGetMidY(self.scrollPill.bounds))
+                                 toView:window]
+        : CGPointZero;
+    [self diagLog:@"FG PILL tap publisher-send failed, fallback chain"];
+    [self openNowPlayingAtPoint:point];
+}
+
+/// Pill play/pause: optimistic flip at once (shared state with
+/// the Safari capsule — the styles are exclusive), then the
+/// existing playback action; the pill refresh reconciles.
+- (void)scrollPillPlayPauseTapped:(id)sender {
+    BOOL nextPlaying = !self.playPauseShowsPlaying;
+    [self diagLog:@"FG PILL playpause -> playing=%d", (int)nextPlaying];
+    self.playPauseShowsPlaying = nextPlaying;
+    self.hasOptimisticPlayPause = YES;
+    self.optimisticPlayPauseTime = [NSDate date];
+    [self setScrollPillPlayPausePlaying:nextPlaying];
+    [self setPlayPauseButtonPlaying:nextPlaying];
+    [self performPlayerAction:0];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf refreshScrollPillNowPlaying];
+    });
+}
+
+/// Pill horizontal swipe: left = next, right = previous, same
+/// thresholds and slide as the Safari capsule. Vertical drags
+/// do nothing (no swipe-up in scroll-collapse).
+- (void)handleScrollPillPan:(UIPanGestureRecognizer *)pan {
+    if (pan.state != UIGestureRecognizerStateEnded) return;
+    if (!self.enabled || !self.tabBarController) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface]) return;
+    if (self.tabBarController.presentedViewController) return;
+    UIView *pill = self.scrollPill;
+    if (!pill) return;
+    CGPoint translation = [pan translationInView:pill];
+    CGPoint velocity = [pan velocityInView:pill];
+    if (fabs(translation.x) <= fabs(translation.y)) return;
+    CGFloat predictedX = translation.x + velocity.x * 0.2;
+    BOOL left;
+    if (translation.x < -kSwipeCommitDistance || predictedX < -kSwipePredictedDistance) {
+        left = YES;
+    } else if (translation.x > kSwipeCommitDistance || predictedX > kSwipePredictedDistance) {
+        left = NO;
+    } else {
+        return;
+    }
+    [self diagLog:@"FG PILL swipe %@", left ? @"left(next)" : @"right(prev)"];
+    [self swipeTrackLeft:left];
+    // swipeTrackLeft polls refreshNowPlaying (Safari-only); poll
+    // the pill refresh on the same cadence so the slide lands.
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf refreshScrollPillNowPlaying];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf refreshScrollPillNowPlaying];
+    });
 }
 
 /// Recursive _UITabButton collector for foregroundAutoTapCurrentTab.
@@ -3615,6 +4252,12 @@ static NSString *CodaShortClassName(Class cls) {
         return;
     }
     if (!self.enabled || !self.tabBarController) return;
+    // v1.30 scroll pill leak guard: no hold, no pill. (The hold
+    // flag is set right after apply returns on the same main-
+    // thread turn, so this can never race a fresh hold.)
+    if (!self.scrollCollapseKeepHidden && [self scrollPillVisible]) {
+        [self hideScrollPillWithReason:@"no-hold"];
+    }
     // v1.30 keep-collapsed 2 (KC2): if the style changed away
     // from scrollCollapse, or the interface rotated to landscape,
     // while a hold was active, restore the expanded native state
@@ -4012,6 +4655,13 @@ static NSString *CodaShortClassName(Class cls) {
 - (BOOL)isPluginOwnedView:(UIView *)view {
     if (!view) return NO;
     if (view == self.barHost) return YES;
+    // v1.30 scroll pill: our compact pill matches the accessory
+    // geometry AND content (cover + title, bottom-anchored), so
+    // every locator must skip it and its subtree — otherwise a
+    // search returns the pill as the "accessory" and the tap /
+    // playback paths press our own view.
+    if (self.scrollPill && (view == self.scrollPill ||
+        [view isDescendantOfView:self.scrollPill])) return YES;
     for (UIView *v = view; v; v = v.superview) {
         if (v == self.barHost) return YES;
         NSString *name = NSStringFromClass([v class]);
@@ -4374,6 +5024,11 @@ static NSString *CodaShortClassName(Class cls) {
         // Never touch the plugin's own host (it lives in the
         // host window, not tabs.view — guard by pointer anyway).
         if (sub == self.barHost) continue;
+        // v1.30 scroll pill: never sweep our own pill (it only
+        // exists in scroll-collapse hold, but a leaked pill must
+        // be removed by the pill guards, not alpha-0'd here and
+        // tracked as hidden chrome).
+        if (sub == self.scrollPill) continue;
         // v1.27 fix #17: never hide the accessory we deliberately
         // positioned at the capsule (alpha 1, masked) — it is not
         // chrome to hide, and hiding it would undo the move every
@@ -4417,6 +5072,7 @@ static NSString *CodaShortClassName(Class cls) {
 /// nested there).
 - (BOOL)isBottomChrome:(UIView *)view inContainer:(UIView *)container {
     if (!view || view == self.barHost) return NO;
+    if (view == self.scrollPill) return NO;
     if ([view isKindOfClass:[UIScrollView class]]) return NO;
     CGRect frame = [self untransformedFrameOfView:view inContainer:container];
     CGFloat containerHeight = container.bounds.size.height;
@@ -5500,6 +6156,9 @@ static NSString *CodaShortClassName(Class cls) {
     if ([gestureRecognizer isKindOfClass:[UILongPressGestureRecognizer class]] &&
         [(UILongPressGestureRecognizer *)gestureRecognizer numberOfTouchesRequired] == 2) return YES;
     if ([touch.view isDescendantOfView:self.playPauseButton]) return NO;
+    // v1.30 scroll pill: same exclusion for the pill's own
+    // play/pause button (its UIControl touches are its own).
+    if (self.scrollPillPlayPause && [touch.view isDescendantOfView:self.scrollPillPlayPause]) return NO;
     // v1.27 fix #16 (passthrough): the capsule's pan + tap now live
     // on the window, so they see EVERY touch in the window. Only
     // accept touches that begin inside the capsule's frame (by
