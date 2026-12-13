@@ -2165,6 +2165,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)foregroundAutoTapCurrentTab;
 - (void)foregroundReassertScrollCollapse;
 - (void)foregroundBounceTabForScrollCollapse;
+- (void)foregroundDelayedBounceTabForScrollCollapse;
 - (void)collectTabButtonsInView:(UIView *)view into:(NSMutableArray<UIControl *> *)out remaining:(NSInteger *)remaining;
 - (BOOL)isPortraitInterface;
 - (void)diagLogBottomZoneDump;
@@ -2727,12 +2728,22 @@ static NSString *CodaShortClassName(Class cls) {
         // below replays one synchronously (no delay, no
         // animation) right after the toggle; the auto-tap stays
         // as the last step (it is a no-op — "no targets").
+        // v1.30 (round 3): the synchronous bounce ALSO does
+        // NOT re-attach — the user's round-2 log proves it
+        // (both TRACE selectedIndex lines fired, bounce done
+        // offY=1764->1764, but offY 2277 still left the bar
+        // visible). A flip that starts and ends in one block
+        // never lets SwiftUI process the intermediate
+        // selection, so the delayed bounce below sets the
+        // other tab, lets one main-queue hop render it for
+        // one frame, then sets it back.
         __weak typeof(strongSelf) weakTap = strongSelf;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             __strong typeof(weakTap) strongTap = weakTap;
             if (!strongTap) return;
             [strongTap foregroundReassertScrollCollapse];
             [strongTap foregroundBounceTabForScrollCollapse];
+            [strongTap foregroundDelayedBounceTabForScrollCollapse];
             [strongTap foregroundAutoTapCurrentTab];
         });
     }];
@@ -2943,6 +2954,98 @@ static NSString *CodaShortClassName(Class cls) {
     UIScrollView *scrollAfter = [self mainScrollViewForSelectedTab];
     CGFloat offYAfter = scrollAfter ? scrollAfter.contentOffset.y : -1;
     [self diagLog:@"FG SC bounce done sel=%ld scroll=%p offY=%.0f->%.0f", (long)tabs.selectedIndex, scrollAfter, offYBefore, offYAfter];
+}
+
+/// v1.30 (scroll-collapse foreground fix, round 3): the
+/// synchronous bounce (round 2) does NOT re-attach UIKit's
+/// .onScrollDown observation — the user's round-2 log proves it:
+/// both TRACE selectedIndex lines fired (0->1, 1->0), FG SC bounce
+/// done offY=1764->1764 (offset preserved, no visible page
+/// change), but after scrolling to offY=2277 the bar still did
+/// not collapse. A flip that starts and ends in the same block
+/// never lets SwiftUI process the intermediate selection: the
+/// TabView is SwiftUI, its selection binding is the source of
+/// truth, and a 0->1->0 inside one block coalesces to no net
+/// change — SwiftUI never re-renders the other tab, so its scroll
+/// observation is never re-established. The manual tap works
+/// precisely because the user STAYS on the other tab across real
+/// runloop passes. This replays the manual tap with a real
+/// intermediate state: set selectedIndex to the other tab, let
+/// one main-queue hop pass so SwiftUI renders the other tab for
+/// one frame (~16ms, the shortest gap that still registers),
+/// then set it back. The other tab may flash for that one frame;
+/// the FG SC bounce3 mid line records whether the intermediate
+/// state actually registered (selectedIndex still the other tab
+/// and its scroll view present) — if SwiftUI reset the selection
+/// back before the hop, midSel reads the original tab and the
+/// log proves the coalescing went the other way. Scroll-collapse
+/// + portrait only; skipped while a sheet is presented. No
+/// setTabBarHidden is used.
+- (void)foregroundDelayedBounceTabForScrollCollapse {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self foregroundDelayedBounceTabForScrollCollapse]; });
+        return;
+    }
+    if (!self.enabled) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface]) {
+        [self diagLog:@"FG SC bounce3 skipped landscape"];
+        return;
+    }
+    if (![self refreshTabBarController]) {
+        [self diagLog:@"FG SC bounce3 no live tabs"];
+        return;
+    }
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs) {
+        [self diagLog:@"FG SC bounce3 no tabs"];
+        return;
+    }
+    if (tabs.presentedViewController) {
+        [self diagLog:@"FG SC bounce3 skipped sheet=%@", CodaShortClassName([tabs.presentedViewController class])];
+        return;
+    }
+    NSInteger sel = tabs.selectedIndex;
+    if (sel < 0 || sel > 2) {
+        [self diagLog:@"FG SC bounce3 bad sel=%ld", (long)sel];
+        return;
+    }
+    NSInteger other = (sel == 0) ? 1 : 0;
+    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+    CGFloat offYBefore = scroll ? scroll.contentOffset.y : -1;
+    [self diagLog:@"FG SC bounce3 sel=%ld ->%ld offY=%.0f", (long)sel, (long)other, offYBefore];
+    @try {
+        tabs.selectedIndex = other;
+    } @catch (NSException *e) {
+        [self diagLog:@"FG SC bounce3 failed %@", e.reason ?: @"?"];
+        return;
+    }
+    // Stage 2, one main-queue hop later: the runloop has now
+    // rendered the other tab for one frame, so SwiftUI has seen
+    // the intermediate selection. Set it back. The mid line
+    // proves whether the intermediate state registered.
+    __weak typeof(self) weakSelf = self;
+    __weak UITabBarController *weakTabs = tabs;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        __strong UITabBarController *strongTabs = weakTabs;
+        if (!strongSelf || !strongSelf.enabled) return;
+        if (![[strongSelf readStyle] isEqualToString:kStyleScrollCollapse]) return;
+        if (![strongSelf isPortraitInterface]) return;
+        if (!strongTabs || strongTabs.presentedViewController) return;
+        NSInteger midSel = strongTabs.selectedIndex;
+        UIScrollView *midScroll = [strongSelf mainScrollViewForSelectedTab];
+        [strongSelf diagLog:@"FG SC bounce3 mid sel=%ld scroll=%p offY=%.0f", (long)midSel, midScroll, midScroll ? midScroll.contentOffset.y : -1];
+        @try {
+            strongTabs.selectedIndex = sel;
+        } @catch (NSException *e) {
+            [strongSelf diagLog:@"FG SC bounce3 back failed %@", e.reason ?: @"?"];
+            return;
+        }
+        UIScrollView *scrollAfter = [strongSelf mainScrollViewForSelectedTab];
+        CGFloat offYAfter = scrollAfter ? scrollAfter.contentOffset.y : -1;
+        [strongSelf diagLog:@"FG SC bounce3 done sel=%ld scroll=%p offY=%.0f->%.0f", (long)strongTabs.selectedIndex, scrollAfter, offYBefore, offYAfter];
+    });
 }
 
 /// Recursive _UITabButton collector for foregroundAutoTapCurrentTab.
