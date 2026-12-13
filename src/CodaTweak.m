@@ -2215,7 +2215,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.29";
+    self.title = @"CodaTweak v1.30";
     return self;
 }
 
@@ -7303,11 +7303,30 @@ static void collectAccessibleElementsInView(UIView *view,
     self.barHost.hidden = NO;
     UIViewController *top = [self topmostPresentedViewControllerInWindow:window];
     UIView *topView = top ? top.view : nil;
-    if (topView && topView.superview == window) {
-        NSUInteger hostIdx = [window.subviews indexOfObject:self.barHost];
-        NSUInteger topIdx = [window.subviews indexOfObject:topView];
-        if (hostIdx != NSNotFound && topIdx != NSNotFound && hostIdx > topIdx) {
-            [window insertSubview:self.barHost belowSubview:topView];
+    if (topView) {
+        // v1.30: walk up from the presented view to the ancestor
+        // that is a direct subview of the window (the modal's
+        // window-level container). A SwiftUI fullScreenCover nests
+        // the presented view inside a UITransitionView, so
+        // topView.superview == window is false and the old code
+        // fell through to the no-modal branch — after a rotation
+        // rebuild the fresh bar (addSubview: puts it on top) stayed
+        // above the sheet. When topView IS a direct window subview
+        // the walk is a no-op and the behaviour is unchanged.
+        UIView *modalContainer = topView;
+        while (modalContainer.superview && modalContainer.superview != window) {
+            modalContainer = modalContainer.superview;
+        }
+        if (modalContainer.superview == window) {
+            NSUInteger hostIdx = [window.subviews indexOfObject:self.barHost];
+            NSUInteger topIdx = [window.subviews indexOfObject:modalContainer];
+            if (hostIdx != NSNotFound && topIdx != NSNotFound && hostIdx > topIdx) {
+                [window insertSubview:self.barHost belowSubview:modalContainer];
+                [self diagLog:@"BARVIS modal=1 top=%@ direct=%d below=%@",
+                    CodaShortClassName([topView class]),
+                    (topView.superview == window),
+                    CodaShortClassName([modalContainer class])];
+            }
         }
     } else {
         UIView *tabsView = self.tabBarController.view;
