@@ -1136,6 +1136,29 @@ static UIVisualEffect *CodaGlassEffect(void) {
     return cached;
 }
 
+/// A FRESH glass effect for the selected-tab highlight, tinted
+/// for the current appearance. This must never reuse
+/// CodaGlassEffect's cached instance: tinting that shared
+/// effect would tint every capsule/player/tab glass in the
+/// bar. Runtime lookup for the same older-SDK reason as above;
+/// falls back to a thin system material blur where UIGlassEffect
+/// is unavailable.
+static UIVisualEffect *CodaTintedGlassEffect(UIColor *tint) {
+    Class glassClass = NSClassFromString(@"UIGlassEffect");
+    if (glassClass) {
+        UIVisualEffect *effect = [[glassClass alloc] init];
+        if ([effect isKindOfClass:[UIVisualEffect class]]) {
+            SEL tintSel = NSSelectorFromString(@"setTintColor:");
+            if (tint && [effect respondsToSelector:tintSel]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(effect, tintSel, tint);
+            }
+            return effect;
+        }
+    }
+    return [UIBlurEffect effectWithStyle:
+        UIBlurEffectStyleSystemThinMaterial];
+}
+
 #pragma mark - PlayerService bridge (runtime-resolved addresses)
 
 /// Resolved runtime addresses (vmaddr + slide). 0 = not resolved.
@@ -2140,6 +2163,13 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) CGFloat drawnMorphProgress;
 @property (nonatomic, assign) CGFloat drawnMorphVelocity;
 @property (nonatomic, assign) CGFloat drawnMorphTarget;
+// Direction-aware tab/capsule morph curve anchors. The left
+// button runs ahead of the player on collapse and mirrors on
+// expand; anchoring at the retarget point keeps a mid-flight
+// reversal continuous (no jump when direction flips).
+@property (nonatomic, assign) CGFloat drawnTabCurveAnchorProgress;
+@property (nonatomic, assign) CGFloat drawnTabCurveAnchorValue;
+@property (nonatomic, assign) CGFloat drawnTransportCurveAnchorValue;
 @property (nonatomic, assign) CFTimeInterval drawnMorphLastTimestamp;
 @property (nonatomic, assign) BOOL drawnModalSuspended;
 @property (nonatomic, assign) CGFloat drawnAnchorOffset;
@@ -2171,7 +2201,7 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, weak) NSLayoutConstraint *drawnNextWidthConstraint;
 @property (nonatomic, weak) NSLayoutConstraint *drawnNextTrailingConstraint;
 @property (nonatomic, strong) UIVisualEffectView *drawnTabGlass;
-@property (nonatomic, weak) UIView *drawnTabHighlight;
+@property (nonatomic, weak) UIVisualEffectView *drawnTabHighlight;
 @property (nonatomic, assign) UIUserInterfaceStyle drawnAppearanceStyle;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *drawnTabButtons;
 @property (nonatomic, strong) NSMutableArray<UIImageView *> *drawnTabIcons;
@@ -8068,9 +8098,14 @@ static void collectAccessibleElementsInView(UIView *view,
 }
 
 /// Icon frame for a tab/capsule icon centred at `center`, scaled
-/// so the RENDERED GLYPH INK matches the native measured glyph
-/// size (推荐 27.0x24.0pt, 探索 23.3x23.3pt from the 3x
-/// comparison screenshots). 音乐库 is left exactly as drawn6
+/// so the RENDERED GLYPH INK matches the native glyph size.
+/// Drawn7 targeted the screenshot-measured ink boxes
+/// (推荐 27.0x24.0pt, 探索 23.3x23.3pt) and the user still
+/// found both slightly small on device (2026-12-14) — faint
+/// anti-aliased edge ink inflates the measured box versus
+/// perceived size — so the targets run ~9% larger
+/// (推荐 29.4x26.2pt, 探索 25.4x25.4pt). 音乐库 is left
+/// exactly as drawn6
 /// (intrinsic size, no offset) — the user confirmed it correct.
 /// The frame origin compensates asymmetric padding so the ink
 /// centre, not the image centre, sits on `center`.
@@ -8085,8 +8120,8 @@ static void collectAccessibleElementsInView(UIView *view,
                           center.y - size.height / 2.0,
                           size.width, size.height);
     }
-    CGSize target = (index == 0) ? CGSizeMake(27.0, 24.0)
-                                 : CGSizeMake(23.3, 23.3);
+    CGSize target = (index == 0) ? CGSizeMake(29.4, 26.2)
+                                 : CGSizeMake(25.4, 25.4);
     static NSMutableDictionary<NSString *, NSValue *> *inkCache = nil;
     static dispatch_once_t inkOnce;
     dispatch_once(&inkOnce, ^{ inkCache = [NSMutableDictionary dictionary]; });
@@ -8113,7 +8148,7 @@ static void collectAccessibleElementsInView(UIView *view,
                            target.height / ink.size.height);
     // Only ever enlarge (padding compensation), capped so a
     // mis-measured ink rect can never blow the icon up.
-    scale = MIN(MAX(scale, 1.0), 1.6);
+    scale = MIN(MAX(scale, 1.0), 1.75);
     CGSize frameSize = CGSizeMake(size.width * scale, size.height * scale);
     CGPoint inkCenter = CGPointMake(CGRectGetMidX(ink) * scale,
                                     CGRectGetMidY(ink) * scale);
@@ -8161,17 +8196,26 @@ static void collectAccessibleElementsInView(UIView *view,
     UIVisualEffectView *tabGlass = [self drawnGlassWithCornerRadius:31.0];
     [host addSubview:tabGlass];
     self.drawnTabGlass = tabGlass;
-    // Selected-tab button-shaped highlight, like native: a dark
-    // translucent capsule behind the selected tab, spanning most
-    // of its slot (user-confirmed requirement 2026-12-14:
-    // "要求和原版一样，底部选中时有一个按钮形状"). Added before
-    // the buttons so it sits behind icon + label; positioned by
-    // drawnLayoutElements / drawnRefreshTabSelection.
-    UIView *highlight = [[UIView alloc] init];
+    // Selected-tab button-shaped highlight, like native: a
+    // FROSTED-GLASS capsule behind the selected tab, spanning
+    // most of its slot (user requirements 2026-12-14:
+    // "要求和原版一样，底部选中时有一个按钮形状" and
+    // "展开状态下，选中的按钮底部原版是有毛玻璃的"). Real
+    // UIGlassEffect (fresh tinted instance, never the shared
+    // cached effect), clipped to the 124x54 radius-27 rounded
+    // rect by the glass helper's masksToBounds. Added before
+    // the buttons so it sits behind icon + label, which stay
+    // crisp above it; positioned by drawnLayoutElements /
+    // drawnRefreshTabSelection and morphed/faded exactly like
+    // the old flat wash. Appearance tint is applied by
+    // drawnUpdateAppearance.
+    UIVisualEffectView *highlight =
+        [self drawnGlassWithCornerRadius:27.0];
+    highlight.effect = CodaTintedGlassEffect(
+        [UIColor colorWithWhite:1.0 alpha:0.22]);
+    highlight.contentView.backgroundColor =
+        [UIColor colorWithWhite:0.0 alpha:0.05];
     highlight.userInteractionEnabled = NO;
-    highlight.layer.cornerRadius = 27.0;
-    highlight.layer.masksToBounds = YES;
-    highlight.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.10];
     [tabGlass.contentView addSubview:highlight];
     self.drawnTabHighlight = highlight;
     self.drawnTabButtons = [NSMutableArray array];
@@ -8392,11 +8436,19 @@ static void collectAccessibleElementsInView(UIView *view,
     self.drawnTabGlass.layer.borderColor = border;
     self.drawnCapsule.layer.borderColor = border;
     self.drawnPill.layer.borderColor = border;
-    // Selected highlight: dark translucent over dark glass,
-    // subtle dark wash over light glass (native look).
-    self.drawnTabHighlight.backgroundColor = dark ?
-        [UIColor colorWithWhite:0.0 alpha:0.38] :
-        [UIColor colorWithWhite:0.0 alpha:0.08];
+    self.drawnTabHighlight.layer.borderColor = border;
+    // Selected highlight frosted glass: dark-tinted glass over
+    // dark pages, light-tinted glass over light pages, with a
+    // whisper of wash in the content view so the button shape
+    // reads clearly in both appearances (native look). Fresh
+    // effect instance per appearance flip — never tint the
+    // shared cached glass effect.
+    self.drawnTabHighlight.effect = CodaTintedGlassEffect(dark ?
+        [UIColor colorWithWhite:0.0 alpha:0.28] :
+        [UIColor colorWithWhite:1.0 alpha:0.22]);
+    self.drawnTabHighlight.contentView.backgroundColor = dark ?
+        [UIColor colorWithWhite:0.0 alpha:0.18] :
+        [UIColor colorWithWhite:0.0 alpha:0.05];
     [self drawnRefreshTabSelection];
     [self diagLog:@"FG DRAWN appearance %@ %@",
         dark ? @"dark" : @"light", detail ?: @""];
@@ -8506,6 +8558,70 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
                       MAX(1.0, CodaDrawnLerp(a.size.height, b.size.height, t)));
 }
 
+/// Anchored ease-out morph curve. Collapse uses
+/// f(u) = 1-(1-u)^k over the remaining progress range;
+/// expand mirrors it. Anchoring at the last retarget point
+/// means reversing mid-flight remaps only the remaining
+/// range, so the presentation value never jumps. Endpoints
+/// are exact (0/1), derivative reaches 0 at the landing end,
+/// and there is no overshoot.
+- (CGFloat)drawnAnchoredProgressForProgress:(CGFloat)pc
+                                   exponent:(CGFloat)k
+                                anchorValue:(CGFloat)rawAnchorValue {
+    if (pc <= 0.0) return 0.0;
+    if (pc >= 1.0) return 1.0;
+    CGFloat anchorP = CodaDrawnClamp01(self.drawnTabCurveAnchorProgress);
+    CGFloat anchorV = CodaDrawnClamp01(rawAnchorValue);
+    if (self.drawnMorphTarget > 0.5) {
+        // Collapsing toward 1.
+        if (pc <= anchorP) {
+            if (anchorP <= 0.0) return anchorV;
+            return anchorV * pow(pc / anchorP, k);
+        }
+        CGFloat u = (pc - anchorP) / (1.0 - anchorP);
+        return anchorV + (1.0 - anchorV) * (1.0 - pow(1.0 - u, k));
+    }
+    // Expanding toward 0 (mirror curve).
+    if (pc >= anchorP) {
+        if (anchorP >= 1.0) return anchorV;
+        return anchorV + (1.0 - anchorV) *
+            (1.0 - pow((1.0 - pc) / (1.0 - anchorP), k));
+    }
+    if (anchorP <= 0.0) return anchorV;
+    return anchorV * pow(pc / anchorP, k);
+}
+
+/// Left-button (tab glass + internals) morph progress. The
+/// user still found the left button slow on collapse in
+/// drawn7 (pc^0.82 internals, glass frame at pc), so the
+/// whole left surface runs ahead of the player frame on an
+/// anchored ease-out curve (k=1.9: pc 0.25 -> 0.42,
+/// 0.5 -> 0.73, 0.75 -> 0.93), mirrored on expand so the
+/// capsule also opens promptly.
+- (CGFloat)drawnTabProgressForProgress:(CGFloat)pc {
+    return [self drawnAnchoredProgressForProgress:pc
+                                         exponent:1.9
+                                      anchorValue:
+        self.drawnTabCurveAnchorValue];
+}
+
+/// Player-content (transport/texts) morph progress. The play
+/// button must travel directly and promptly to its final
+/// pill position (user 2026-12-14: "收缩时播放键还是没有
+/// 马上去到正确位置"), so content reflow runs on a stronger
+/// anchored ease-out (k=2.7: pc 0.1 -> 0.25, 0.25 -> 0.54,
+/// 0.5 -> 0.85, 0.75 -> 0.98), mirrored on expand. The
+/// player frame's right edge is stationary between expanded
+/// and pill geometry, so completing the trailing/width
+/// reflow early puts play on its final screen position
+/// early and keeps it there — no lag, drift, or late settle.
+- (CGFloat)drawnTransportProgressForProgress:(CGFloat)pc {
+    return [self drawnAnchoredProgressForProgress:pc
+                                         exponent:2.7
+                                      anchorValue:
+        self.drawnTransportCurveAnchorValue];
+}
+
 /// Apply one morph frame at progress p. This is the whole
 /// native-style transition in one place:
 ///   - tab glass frame shrinks toward the capsule rect while
@@ -8547,15 +8663,18 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     // is no higher-then-drop on expand and no jump on collapse.
     self.drawnExpandedPlayer.frame =
         CodaDrawnLerpRect(self.drawnPlayerFrame, self.drawnPillFrame, pc);
+    // Left surface on its own faster curve (see
+    // drawnTabProgressForProgress:); player stays on pc.
+    CGFloat tabP = [self drawnTabProgressForProgress:pc];
     self.drawnTabGlass.frame =
-        CodaDrawnLerpRect(self.drawnTabFrame, self.drawnCapsuleFrame, pc);
+        CodaDrawnLerpRect(self.drawnTabFrame, self.drawnCapsuleFrame, tabP);
     self.drawnCapsule.frame = self.drawnCapsuleFrame;
     self.drawnPill.frame = self.drawnPillFrame;
     self.drawnExpandedPlayer.layer.cornerRadius = 24.0;
     self.drawnPill.layer.cornerRadius = 24.0;
     self.drawnCapsule.layer.cornerRadius = 24.0;
     self.drawnTabGlass.layer.cornerRadius =
-        CodaDrawnLerp(31.0, 24.0, pc);
+        CodaDrawnLerp(31.0, 24.0, tabP);
 
     // No glass crossfade at all: alphas stay 1 and the
     // endpoint swap happens at identical frames, so total
@@ -8583,29 +8702,30 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     // Prev/next: fade + shrink early in collapse (late on
     // expand), layout widths collapse so title/play reflow
     // into the compact pill layout without jumping.
-    CGFloat transportAlpha = 1.0 - CodaDrawnSmoothStep(0.0, 0.35, pc);
+    CGFloat transportAlpha = 1.0 - CodaDrawnSmoothStep(0.0, 0.30, pc);
     CGFloat transportScale = CodaDrawnLerp(1.0, 0.72,
-        CodaDrawnSmoothStep(0.0, 0.35, pc));
+        CodaDrawnSmoothStep(0.0, 0.30, pc));
     self.drawnPrevButton.alpha = transportAlpha;
     self.drawnNextButton.alpha = transportAlpha;
     self.drawnPrevButton.transform =
         CGAffineTransformMakeScale(transportScale, transportScale);
     self.drawnNextButton.transform =
         CGAffineTransformMakeScale(transportScale, transportScale);
-    // ONE layout curve for widths + trailing + texts, done by
-    // pc=0.70. The old split curves (widths done at 0.58,
-    // trailing creeping to 0.88) made the play button drift
-    // relative to the frame through the spring tail — the
-    // player sat in the wrong place, hitched, then settled
-    // (user 2026-12-14). Now content reflow finishes together
-    // and the last stretch is a pure frame lerp landing
-    // exactly on the pill. Land EXACTLY on the pill layout
+    // ONE layout curve for widths + trailing + texts, on the
+    // strong anchored ease-out above (k=2.7): content reflow
+    // is ~54% done at pc=0.25, ~85% at pc=0.5 and ~98% at
+    // pc=0.75, so the play button reaches its final pill
+    // position promptly and directly instead of lagging the
+    // frame and settling late (user 2026-12-14). Drawn7's
+    // smoothstep(0.05,0.70) started slowly and drifted play
+    // relative to the frame. Land EXACTLY on the pill layout
     // (play right edge flush, texts 8pt from play) so the
     // endpoint swap has no jump: next trailing -4 -> -20
     // compensates the two 10pt transport spacings at zero
     // width, and texts trailing -10 -> +2 completes the 8pt
-    // pill gap.
-    CGFloat transportLayout = CodaDrawnSmoothStep(0.05, 0.70, pc);
+    // pill gap. Expand mirrors the same curve.
+    CGFloat transportLayout =
+        [self drawnTransportProgressForProgress:pc];
     self.drawnPrevWidthConstraint.constant =
         36.0 * (1.0 - transportLayout);
     self.drawnNextWidthConstraint.constant =
@@ -8614,10 +8734,11 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         CodaDrawnLerp(-4.0, -20.0, transportLayout);
     self.drawnTextsTrailingConstraint.constant =
         CodaDrawnLerp(-10.0, 2.0, transportLayout);
-    // Synchronous layout only while constants are moving;
-    // after that the frame lerp alone drives the player and
-    // async layout follows the frame.
-    if (pc < 0.80) [self.drawnExpandedPlayer layoutIfNeeded];
+    // Synchronous layout every morph frame: the hierarchy is
+    // tiny, and async layout following the frame was part of
+    // the play button sitting off-position then hitching
+    // into place. Play is on its curve position this frame.
+    [self.drawnExpandedPlayer layoutIfNeeded];
 
     // Tab internals converge on the capsule centre in SCREEN
     // space, driven by the SAME progress as the glass/player
@@ -8633,14 +8754,14 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
     CGFloat tabH = self.drawnTabFrame.size.height;
     CGRect glassBounds = self.drawnTabGlass.bounds;
-    // Converge runs slightly AHEAD of the frame lerp
-    // (pc^0.82): the selected icon/highlight reach the
-    // capsule centre in step with the pill instead of
-    // creeping through the spring tail — the left button
-    // felt slow (user 2026-12-14). Still exactly 0/1 at the
-    // endpoints, still a pure function of pc, so reversal
-    // stays seamless and no second surface ever shows.
-    CGFloat converge = pow(pc, 0.82);
+    // Internals converge on the same faster left-surface
+    // curve as the glass frame (tabP, anchored k=1.9):
+    // icon, highlight, glass edge all move together and land
+    // with the pill at the endpoint — drawn7's pc^0.82
+    // internals with the frame at pc still felt slow on the
+    // left (user 2026-12-14). Anchoring keeps reversal
+    // seamless and no second surface ever shows.
+    CGFloat converge = tabP;
     CGFloat labelAlpha = 1.0 - CodaDrawnSmoothStep(0.0, 0.35, pc);
     CGFloat unselectedAlpha =
         1.0 - CodaDrawnSmoothStep(0.05, 0.45, pc);
@@ -8764,6 +8885,9 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnMorphProgress = collapsed ? 1.0 : 0.0;
     self.drawnMorphVelocity = 0.0;
     self.drawnMorphTarget = self.drawnMorphProgress;
+    self.drawnTabCurveAnchorProgress = self.drawnMorphProgress;
+    self.drawnTabCurveAnchorValue = self.drawnMorphProgress;
+    self.drawnTransportCurveAnchorValue = self.drawnMorphProgress;
     self.drawnMorphLastTimestamp = 0;
     [self drawnLayoutElements];
     [self drawnApplyMorphProgress:self.drawnMorphProgress];
@@ -8810,6 +8934,16 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         self.drawnMorphProgress = collapsed ? 0.0 : 1.0;
         self.drawnMorphVelocity = 0.0;
     }
+    // Anchor the left/transport curves at the current presentation
+    // value BEFORE flipping direction, so a mid-flight reversal
+    // remaps only the remaining range with no jump.
+    CGFloat currentPC = CodaDrawnClamp01(self.drawnMorphProgress);
+    CGFloat currentTabP = [self drawnTabProgressForProgress:currentPC];
+    CGFloat currentTransportP =
+        [self drawnTransportProgressForProgress:currentPC];
+    self.drawnTabCurveAnchorProgress = currentPC;
+    self.drawnTabCurveAnchorValue = currentTabP;
+    self.drawnTransportCurveAnchorValue = currentTransportP;
     self.drawnCollapsed = collapsed;
     self.drawnMorphTarget = target;
     // Seed the timestamp NOW so the first display-link tick
