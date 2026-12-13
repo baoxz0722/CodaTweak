@@ -2384,7 +2384,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 @implementation CodaPluginSettingsViewController
 
 - (instancetype)init {
-    self = [super initWithStyle:UITableViewStyleGrouped];
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
     self.title = @"CodaTweak v1.31";
     return self;
@@ -2400,6 +2400,109 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     // v1.26 (repo link): the plugin-repo link row at the very bottom.
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaRepoLinkCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaUpdateCheckCell"];
+    // Settings UI matched to Coda's native grouped settings:
+    // light-grey page, large-radius cards, hairline separators
+    // inset to the card content, generous row heights. Dynamic
+    // system colours keep dark mode correct automatically.
+    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.tableView.separatorColor = [UIColor separatorColor];
+    self.tableView.separatorInset = UIEdgeInsetsMake(0, 20, 0, 20);
+    self.tableView.rowHeight = 54;
+    if (@available(iOS 15.0, *)) {
+        self.tableView.sectionHeaderTopPadding = 18;
+    }
+}
+
+/// Coda accent red (same red as the selected tab / native
+/// switch and segmented pill in Coda's settings).
+- (UIColor *)codaAccentColor {
+    return [UIColor colorWithRed:236.0/255.0 green:73.0/255.0 blue:73.0/255.0 alpha:1.0];
+}
+
+/// Large-radius card background for a cell, rounding only the
+/// outer corners of each section (first row top, last row
+/// bottom), like Coda's native grouped cards.
+- (void)tableView:(UITableView *)tableView
+  willDisplayCell:(UITableViewCell *)cell
+forRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSInteger rows = [tableView numberOfRowsInSection:indexPath.section];
+    CACornerMask corners = 0;
+    if (indexPath.row == 0) corners |= kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
+    if (indexPath.row == rows - 1) corners |= kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+    UIView *card = [[UIView alloc] init];
+    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    card.layer.cornerRadius = 24;
+    card.layer.maskedCorners = corners;
+    card.layer.masksToBounds = YES;
+    cell.backgroundView = card;
+    UIView *selected = [[UIView alloc] init];
+    selected.backgroundColor = [UIColor tertiarySystemFillColor];
+    selected.layer.cornerRadius = 24;
+    selected.layer.maskedCorners = corners;
+    selected.layer.masksToBounds = YES;
+    cell.selectedBackgroundView = selected;
+    cell.backgroundColor = [UIColor clearColor];
+    cell.contentView.backgroundColor = [UIColor clearColor];
+    cell.separatorInset = (indexPath.row == rows - 1)
+        ? UIEdgeInsetsMake(0, 10000, 0, 0)
+        : UIEdgeInsetsMake(0, 20, 0, 20);
+    cell.layoutMargins = UIEdgeInsetsMake(0, 20, 0, 20);
+    cell.preservesSuperviewLayoutMargins = NO;
+}
+
+/// Grey semibold section header aligned with card content,
+/// matching Coda's native settings headers.
+- (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
+    NSString *title = [self tableView:tableView titleForHeaderInSection:section];
+    if (!title) return nil;
+    UIView *header = [[UIView alloc] init];
+    UILabel *label = [[UILabel alloc] init];
+    label.text = title;
+    label.font = [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold];
+    label.textColor = [UIColor secondaryLabelColor];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [header addSubview:label];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:40],
+        [label.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-40],
+        [label.bottomAnchor constraintEqualToAnchor:header.bottomAnchor constant:-8],
+    ]];
+    return header;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
+    return [self tableView:tableView titleForHeaderInSection:section] ? 46 : 12;
+}
+
+/// Grey explanatory footer below the card, aligned with card
+/// content, matching Coda's native settings footers.
+- (UIView *)tableView:(UITableView *)tableView viewForFooterInSection:(NSInteger)section {
+    NSString *title = [self tableView:tableView titleForFooterInSection:section];
+    if (!title) return nil;
+    UIView *footer = [[UIView alloc] init];
+    UILabel *label = [[UILabel alloc] init];
+    label.text = title;
+    label.numberOfLines = 0;
+    label.font = [UIFont systemFontOfSize:16 weight:UIFontWeightRegular];
+    label.textColor = [UIColor secondaryLabelColor];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [footer addSubview:label];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:40],
+        [label.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-40],
+        [label.topAnchor constraintEqualToAnchor:footer.topAnchor constant:10],
+        [label.bottomAnchor constraintEqualToAnchor:footer.bottomAnchor constant:-4],
+    ]];
+    return footer;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
+    return [self tableView:tableView titleForFooterInSection:section]
+        ? UITableViewAutomaticDimension : 12;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView estimatedHeightForFooterInSection:(NSInteger)section {
+    return [self tableView:tableView titleForFooterInSection:section] ? 72 : 12;
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -2468,15 +2571,15 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 label = [[UILabel alloc] init];
                 label.tag = 9001;
                 label.numberOfLines = 0;
-                label.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
+                label.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
                 label.textColor = [UIColor secondaryLabelColor];
                 label.translatesAutoresizingMaskIntoConstraints = NO;
                 [cell.contentView addSubview:label];
                 [NSLayoutConstraint activateConstraints:@[
-                    [label.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
-                    [label.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
-                    [label.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8],
-                    [label.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8],
+                    [label.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
+                    [label.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-20],
+                    [label.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:12],
+                    [label.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-12],
                 ]];
             }
             label.text = [[CodaTweakManager sharedManager] diagLogText];
@@ -2487,12 +2590,16 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagSwitchCell" forIndexPath:indexPath];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             cell.textLabel.text = @"诊断日志";
+            cell.textLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightRegular];
+            cell.textLabel.textColor = [UIColor labelColor];
+            cell.accessoryType = UITableViewCellAccessoryNone;
             UISwitch *sw = (UISwitch *)cell.accessoryView;
             if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
                 sw = [[UISwitch alloc] init];
                 [sw addTarget:self action:@selector(diagLogSwitchChanged:) forControlEvents:UIControlEventValueChanged];
                 cell.accessoryView = sw;
             }
+            sw.onTintColor = [self codaAccentColor];
             sw.on = [[CodaTweakManager sharedManager] diagLogEnabled];
             return cell;
         }
@@ -2503,15 +2610,19 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagClearCell" forIndexPath:indexPath];
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             cell.textLabel.text = self.copyFeedbackShown ? @"已复制" : @"复制到剪贴板";
-            cell.textLabel.textAlignment = NSTextAlignmentCenter;
-            cell.textLabel.textColor = [UIColor systemBlueColor];
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+            cell.textLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightRegular];
+            cell.textLabel.textColor = [UIColor labelColor];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagClearCell" forIndexPath:indexPath];
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.textLabel.text = @"清空诊断日志";
-        cell.textLabel.textAlignment = NSTextAlignmentCenter;
-        cell.textLabel.textColor = [UIColor systemRedColor];
+        cell.textLabel.textAlignment = NSTextAlignmentLeft;
+        cell.textLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightRegular];
+        cell.textLabel.textColor = [self codaAccentColor];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
     if (indexPath.section == 2) {
@@ -2523,8 +2634,10 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaUpdateCheckCell" forIndexPath:indexPath];
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             cell.textLabel.text = self.updateFeedbackText ?: @"检查更新";
-            cell.textLabel.textAlignment = NSTextAlignmentCenter;
-            cell.textLabel.textColor = [UIColor systemBlueColor];
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+            cell.textLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightRegular];
+            cell.textLabel.textColor = [UIColor labelColor];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
         // v1.26 (repo link): the plugin-repo link row, at the very
@@ -2534,8 +2647,12 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaRepoLinkCell" forIndexPath:indexPath];
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.textLabel.text = @"插件仓库：github.com/meizijiu-18/CodaTweak";
-        cell.textLabel.textAlignment = NSTextAlignmentCenter;
-        cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.textLabel.textAlignment = NSTextAlignmentLeft;
+        cell.textLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightRegular];
+        cell.textLabel.textColor = [UIColor labelColor];
+        cell.textLabel.adjustsFontSizeToFitWidth = YES;
+        cell.textLabel.minimumScaleFactor = 0.72;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaStyleCell" forIndexPath:indexPath];
@@ -2544,6 +2661,18 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         UISegmentedControl *seg = [[UISegmentedControl alloc]
             initWithItems:@[@"原始版本", @"滚动收缩", @"Safari 风格"]];
         seg.translatesAutoresizingMaskIntoConstraints = NO;
+        // Native Coda segmented look: grey track, red selected
+        // pill with white semibold text.
+        seg.backgroundColor = [UIColor systemGray5Color];
+        seg.selectedSegmentTintColor = [self codaAccentColor];
+        [seg setTitleTextAttributes:@{
+            NSFontAttributeName: [UIFont systemFontOfSize:15 weight:UIFontWeightRegular],
+            NSForegroundColorAttributeName: [UIColor labelColor],
+        } forState:UIControlStateNormal];
+        [seg setTitleTextAttributes:@{
+            NSFontAttributeName: [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold],
+            NSForegroundColorAttributeName: [UIColor whiteColor],
+        } forState:UIControlStateSelected];
         [seg addTarget:self action:@selector(segmentedControlChanged:) forControlEvents:UIControlEventValueChanged];
         self.styleSegmentedControl = seg;
     }
@@ -2551,10 +2680,10 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     if (seg.superview != cell.contentView) {
         [cell.contentView addSubview:seg];
         [NSLayoutConstraint activateConstraints:@[
-            [seg.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
-            [seg.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+            [seg.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
+            [seg.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-20],
             [seg.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
-            [seg.heightAnchor constraintEqualToConstant:32],
+            [seg.heightAnchor constraintEqualToConstant:38],
         ]];
     }
     [self refreshSegmentedControl];
@@ -2562,14 +2691,14 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 0) return 56;
-    if (indexPath.row == 0) return UITableViewAutomaticDimension;
-    return 44;
+    if (indexPath.section == 0) return 70;
+    if (indexPath.section == 1 && indexPath.row == 0) return UITableViewAutomaticDimension;
+    return 56;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 1 && indexPath.row == 0) return 300;
-    return 56;
+    return 70;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
