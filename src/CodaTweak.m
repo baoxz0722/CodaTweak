@@ -8611,16 +8611,17 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// Player-content (transport/texts) morph progress. The play
 /// button must travel directly and promptly to its final
 /// pill position (user 2026-12-14: "收缩时播放键还是没有
-/// 马上去到正确位置"), so content reflow runs on a stronger
-/// anchored ease-out (k=2.7: pc 0.1 -> 0.25, 0.25 -> 0.54,
-/// 0.5 -> 0.85, 0.75 -> 0.98), mirrored on expand. The
+/// 马上去到正确位置", then "播放器中间的歌名栏长度变化
+/// 不够快"), so content reflow runs on a strong anchored
+/// ease-out (k=3.4: pc 0.1 -> 0.30, 0.25 -> 0.62,
+/// 0.5 -> 0.91, 0.75 -> 0.99), mirrored on expand. The
 /// player frame's right edge is stationary between expanded
 /// and pill geometry, so completing the trailing/width
 /// reflow early puts play on its final screen position
 /// early and keeps it there — no lag, drift, or late settle.
 - (CGFloat)drawnTransportProgressForProgress:(CGFloat)pc {
     return [self drawnAnchoredProgressForProgress:pc
-                                         exponent:2.7
+                                         exponent:3.4
                                       anchorValue:
         self.drawnTransportCurveAnchorValue];
 }
@@ -8715,18 +8716,26 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnNextButton.transform =
         CGAffineTransformMakeScale(transportScale, transportScale);
     // ONE layout curve for widths + trailing + texts, on the
-    // strong anchored ease-out above (k=2.7): content reflow
-    // is ~54% done at pc=0.25, ~85% at pc=0.5 and ~98% at
-    // pc=0.75, so the play button reaches its final pill
-    // position promptly and directly instead of lagging the
-    // frame and settling late (user 2026-12-14). Drawn7's
-    // smoothstep(0.05,0.70) started slowly and drifted play
-    // relative to the frame. Land EXACTLY on the pill layout
-    // (play right edge flush, texts 8pt from play) so the
-    // endpoint swap has no jump: next trailing -4 -> -20
-    // compensates the two 10pt transport spacings at zero
-    // width, and texts trailing -10 -> +2 completes the 8pt
-    // pill gap. Expand mirrors the same curve.
+    // strong anchored ease-out above (k=3.4): content reflow
+    // is ~62% done at pc=0.25, ~91% at pc=0.5 and ~99% at
+    // pc=0.75, so the title bar lengthens and the play button
+    // reaches its final pill position promptly and directly
+    // instead of lagging the frame and settling late (user
+    // 2026-12-14). Land EXACTLY on the pill layout so the
+    // endpoint swap has no jump. Play must travel the full
+    // 50pt from its expanded centre (screen 323) to the pill
+    // centre (screen 373): collapsing the next width 36 -> 0
+    // supplies 36pt, so the next trailing constant must ADD
+    // the remaining 14pt (-4 -> +10), giving play trailing
+    // offset -50 -> 0 (flush with content trailing, exactly
+    // the pill constraint). Drawn8/9 lerped it -4 -> -20,
+    // supplying only 20pt of travel; play stopped 30pt short
+    // of the pill position, hitched, then snapped the last
+    // 30pt at the endpoint swap — the 卡一下 the user filmed
+    // (2026-12-14), which she read as the title bar changing
+    // length too slowly. Texts trailing -10 -> +2 completes
+    // the 8pt pill gap (texts trailing = play leading - 8 at
+    // zero prev width). Expand mirrors the same curve.
     CGFloat transportLayout =
         [self drawnTransportProgressForProgress:pc];
     self.drawnPrevWidthConstraint.constant =
@@ -8734,7 +8743,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnNextWidthConstraint.constant =
         36.0 * (1.0 - transportLayout);
     self.drawnNextTrailingConstraint.constant =
-        CodaDrawnLerp(-4.0, -20.0, transportLayout);
+        CodaDrawnLerp(-4.0, 10.0, transportLayout);
     self.drawnTextsTrailingConstraint.constant =
         CodaDrawnLerp(-10.0, 2.0, transportLayout);
     // Synchronous layout every morph frame: the hierarchy is
