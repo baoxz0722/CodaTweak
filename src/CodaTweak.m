@@ -2208,6 +2208,11 @@ static NSString *CodaShortClassName(Class cls) {
 // v1.26 (thirteenth pass): while YES, the "复制到剪贴板" row shows
 // "已复制" (restored to "复制到剪贴板" ~1.5s later).
 @property (nonatomic, assign) BOOL copyFeedbackShown;
+// 检查更新 row (below the repository row): in-flight guard
+// plus transient feedback text (正在检查… / 已是最新版本 /
+// 检查失败，请稍后再试); nil shows the plain 检查更新 title.
+@property (nonatomic, assign) BOOL updateCheckInFlight;
+@property (nonatomic, copy) NSString *updateFeedbackText;
 @end
 
 @implementation CodaPluginSettingsViewController
@@ -2228,6 +2233,7 @@ static NSString *CodaShortClassName(Class cls) {
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagSwitchCell"];
     // v1.26 (repo link): the plugin-repo link row at the very bottom.
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaRepoLinkCell"];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaUpdateCheckCell"];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -2261,11 +2267,11 @@ static NSString *CodaShortClassName(Class cls) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     // v1.26 (thirteenth pass): section 1 is now 4 rows — log text,
     // log switch, clear, copy to clipboard.
-    // v1.26 (repo link): section 2 is the repo link row, the very
-    // bottom of the panel.
+    // v1.26 (repo link): section 2 is the repo link row plus
+    // the 检查更新 row below it, at the very bottom.
     if (section == 0) return 1;
     if (section == 1) return 4;
-    return 1;
+    return 2;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -2343,6 +2349,18 @@ static NSString *CodaShortClassName(Class cls) {
         return cell;
     }
     if (indexPath.section == 2) {
+        if (indexPath.row == 1) {
+            // 检查更新 row, below the repository row. Same look
+            // as the repository row (centered, blue text); the
+            // title flips to transient feedback while checking
+            // / when already latest / on failure.
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaUpdateCheckCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = self.updateFeedbackText ?: @"检查更新";
+            cell.textLabel.textAlignment = NSTextAlignmentCenter;
+            cell.textLabel.textColor = [UIColor systemBlueColor];
+            return cell;
+        }
         // v1.26 (repo link): the plugin-repo link row, at the very
         // bottom of the panel, below the diagnostic-log section.
         // Same look as the copy/clear rows (centered, blue text);
@@ -2397,6 +2415,10 @@ static NSString *CodaShortClassName(Class cls) {
         [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
         return;
     }
+    if (indexPath.section == 2 && indexPath.row == 1) {
+        [self checkForUpdates];
+        return;
+    }
     if (indexPath.section == 1 && indexPath.row == 2) {
         CodaTweakManager *manager = [CodaTweakManager sharedManager];
         [manager.diagLogLines removeAllObjects];
@@ -2423,6 +2445,140 @@ static NSString *CodaShortClassName(Class cls) {
             [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
         });
     }
+}
+
+#pragma mark - Check for updates
+
+/// Numeric version components from a string like
+/// "CodaTweak v1.30" or tag "v1.31.2": first digit run with
+/// dots, split into integers. Empty when no digits found.
+- (NSArray<NSNumber *> *)versionComponentsFromString:(NSString *)string {
+    if (!string.length) return @[];
+    NSUInteger start = NSNotFound;
+    for (NSUInteger i = 0; i < string.length; i++) {
+        unichar c = [string characterAtIndex:i];
+        if (c >= '0' && c <= '9') { start = i; break; }
+    }
+    if (start == NSNotFound) return @[];
+    NSUInteger end = start;
+    while (end < string.length) {
+        unichar c = [string characterAtIndex:end];
+        if (!((c >= '0' && c <= '9') || c == '.')) break;
+        end++;
+    }
+    NSString *numeric = [string substringWithRange:NSMakeRange(start, end - start)];
+    NSMutableArray<NSNumber *> *components = [NSMutableArray array];
+    for (NSString *part in [numeric componentsSeparatedByString:@"."]) {
+        if (part.length) [components addObject:@([part integerValue])];
+    }
+    return components;
+}
+
+/// YES when candidate is numerically newer than current
+/// (component-wise, missing components count as 0).
+- (BOOL)version:(NSArray<NSNumber *> *)candidate
+    isNewerThan:(NSArray<NSNumber *> *)current {
+    NSUInteger count = MAX(candidate.count, current.count);
+    for (NSUInteger i = 0; i < count; i++) {
+        NSInteger c = i < candidate.count ? candidate[i].integerValue : 0;
+        NSInteger v = i < current.count ? current[i].integerValue : 0;
+        if (c != v) return c > v;
+    }
+    return NO;
+}
+
+/// Show transient feedback in the 检查更新 row, reverting
+/// to the plain title after ~2s (unless superseded).
+- (void)showUpdateFeedback:(NSString *)text {
+    self.updateFeedbackText = text;
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
+                  withRowAnimation:UITableViewRowAnimationNone];
+    if (!text) return;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (![strongSelf.updateFeedbackText isEqualToString:text]) return;
+        strongSelf.updateFeedbackText = nil;
+        [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
+                            withRowAnimation:UITableViewRowAnimationNone];
+    });
+}
+
+/// 检查更新: query the latest GitHub release of
+/// meizijiu-18/CodaTweak, compare its tag numerically with
+/// the current plugin version (parsed from the settings
+/// title, e.g. v1.30 test / v1.29 official). Newer: open
+/// the release page in Safari. Equal/older: 已是最新版本.
+/// Network/parse failure: brief failure text, no crash.
+- (void)checkForUpdates {
+    if (self.updateCheckInFlight) return;
+    self.updateCheckInFlight = YES;
+    [self showUpdateFeedback:@"正在检查…"];
+    NSURL *url = [NSURL URLWithString:
+        @"https://api.github.com/repos/meizijiu-18/CodaTweak/releases/latest"];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.timeoutInterval = 15.0;
+    [request setValue:@"application/vnd.github+json"
+        forHTTPHeaderField:@"Accept"];
+    [request setValue:@"CodaTweak" forHTTPHeaderField:@"User-Agent"];
+    NSArray<NSNumber *> *current =
+        [self versionComponentsFromString:self.title];
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession]
+        dataTaskWithRequest:request
+          completionHandler:^(NSData *data, NSURLResponse *response,
+                              NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.updateCheckInFlight = NO;
+            id json = nil;
+            if (!error && data.length) {
+                json = [NSJSONSerialization JSONObjectWithData:data
+                                                       options:0
+                                                         error:NULL];
+            }
+            NSString *tag = nil;
+            NSString *htmlURL = nil;
+            if ([json isKindOfClass:[NSDictionary class]]) {
+                id tagValue = ((NSDictionary *)json)[@"tag_name"];
+                if ([tagValue isKindOfClass:[NSString class]]) tag = tagValue;
+                id urlValue = ((NSDictionary *)json)[@"html_url"];
+                if ([urlValue isKindOfClass:[NSString class]]) htmlURL = urlValue;
+            }
+            NSArray<NSNumber *> *latest =
+                [strongSelf versionComponentsFromString:tag];
+            if (!tag.length || !latest.count || !current.count) {
+                [[CodaTweakManager sharedManager]
+                    diagLog:@"UPDATE check failed error=%@ tag=%@",
+                    error.localizedDescription ?: @"none", tag ?: @"none"];
+                [strongSelf showUpdateFeedback:@"检查失败，请稍后再试"];
+                return;
+            }
+            if ([strongSelf version:latest isNewerThan:current]) {
+                [[CodaTweakManager sharedManager]
+                    diagLog:@"UPDATE available tag=%@ current=%@",
+                    tag, strongSelf.title ?: @""];
+                [strongSelf showUpdateFeedback:nil];
+                NSURL *page = [NSURL URLWithString:htmlURL ?: @""];
+                if (!page) {
+                    page = [NSURL URLWithString:
+                        @"https://github.com/meizijiu-18/CodaTweak/releases/latest"];
+                }
+                [[UIApplication sharedApplication] openURL:page
+                                                   options:@{}
+                                         completionHandler:nil];
+            } else {
+                [[CodaTweakManager sharedManager]
+                    diagLog:@"UPDATE latest tag=%@ current=%@",
+                    tag, strongSelf.title ?: @""];
+                [strongSelf showUpdateFeedback:@"已是最新版本"];
+            }
+        });
+    }];
+    [task resume];
 }
 
 /// v1.26 (thirteenth pass): the diagnostic-log switch. Off stops
