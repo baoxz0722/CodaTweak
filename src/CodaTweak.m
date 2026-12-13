@@ -1756,6 +1756,104 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     return NO;
 }
 
+#pragma mark - iOS 26 tab accessory environment trait (runtime, no compile-time reference)
+
+typedef id (*GetTraitOverridesFn)(id, SEL);
+typedef NSInteger (*GetTabAccessoryEnvironmentFn)(id, SEL);
+typedef void (*SetTabAccessoryEnvironmentFn)(id, SEL, NSInteger);
+typedef void (*SetNSIntegerValueForTraitFn)(id, SEL, NSInteger, Class);
+typedef void (*RemoveTraitFn)(id, SEL, Class);
+
+/// v1.30 scroll-trait: the trait value that decides Coda's mini
+/// player layout. UITraitTabAccessoryEnvironment (NS_ENUM):
+/// Unspecified = 0, None = 1, Regular = 2, Inline = 3. Coda's
+/// IOSMiniPlayerAccessory reads the bridged SwiftUI environment
+/// key tabViewBottomAccessoryPlacement; .inline renders the
+/// compact player (play only). UIKit sets Inline when the tab bar
+/// minimizes — the hold sets the override instead, because the
+/// scroll observation that would set it is detached. The trait —
+/// not the frame — decides the layout (proven from Coda 0.1.6
+/// source); no frame is moved here. All runtime: the dylib is
+/// built against the iOS 18 SDK, which has no iOS 26 symbol for
+/// any of these selectors.
+
+/// The container's traitOverrides object (UIView.traitOverrides,
+/// iOS 17+), or nil when absent. Overrides modify the trait value
+/// for the object and all its descendants.
+static id CodaTraitOverridesForView(UIView *view) {
+    SEL sel = NSSelectorFromString(@"traitOverrides");
+    if (sel && view && [view respondsToSelector:sel]) {
+        @try {
+            return ((GetTraitOverridesFn)objc_msgSend)(view, sel);
+        } @catch (NSException *e) {
+            return nil;
+        }
+    }
+    return nil;
+}
+
+/// Read UITraitTabAccessoryEnvironment from a view's trait
+/// collection. Returns -1 when the getter does not exist
+/// (iOS < 26) or the read fails. NEVER read the value from the
+/// overrides object — it throws when unset.
+static NSInteger CodaTabAccessoryEnvironmentForView(UIView *view) {
+    if (!view) return -1;
+    @try {
+        id traits = view.traitCollection;
+        if (!traits) return -1;
+        SEL sel = NSSelectorFromString(@"tabAccessoryEnvironment");
+        if (sel && [traits respondsToSelector:sel]) {
+            return ((GetTabAccessoryEnvironmentFn)objc_msgSend)(traits, sel);
+        }
+    } @catch (NSException *e) {
+        return -1;
+    }
+    return -1;
+}
+
+/// Set the trait override to Inline (3) on the accessory
+/// container. Tries the typed setter first, then the generic
+/// NSInteger setter. Returns which setter ran, or @"no setter"
+/// (@"no traitOverrides" / @"failed") when nothing ran.
+static NSString *CodaSetTabAccessoryEnvironmentInlineForContainer(UIView *container) {
+    id overrides = CodaTraitOverridesForView(container);
+    if (!overrides) return @"no traitOverrides";
+    @try {
+        SEL setSel = NSSelectorFromString(@"setTabAccessoryEnvironment:");
+        if (setSel && [overrides respondsToSelector:setSel]) {
+            ((SetTabAccessoryEnvironmentFn)objc_msgSend)(overrides, setSel, 3);
+            return @"setTabAccessoryEnvironment";
+        }
+        SEL setIntSel = NSSelectorFromString(@"setNSIntegerValue:forTrait:");
+        Class traitClass = NSClassFromString(@"UITraitTabAccessoryEnvironment");
+        if (traitClass && setIntSel && [overrides respondsToSelector:setIntSel]) {
+            ((SetNSIntegerValueForTraitFn)objc_msgSend)(overrides, setIntSel, 3, traitClass);
+            return @"setNSIntegerValue:forTrait";
+        }
+    } @catch (NSException *e) {
+        return @"failed";
+    }
+    return @"no setter";
+}
+
+/// Remove the trait override (restore). Returns YES when
+/// removeTrait: ran.
+static BOOL CodaRemoveTabAccessoryEnvironmentOverrideForContainer(UIView *container) {
+    id overrides = CodaTraitOverridesForView(container);
+    if (!overrides) return NO;
+    @try {
+        SEL removeSel = NSSelectorFromString(@"removeTrait:");
+        Class traitClass = NSClassFromString(@"UITraitTabAccessoryEnvironment");
+        if (traitClass && removeSel && [overrides respondsToSelector:removeSel]) {
+            ((RemoveTraitFn)objc_msgSend)(overrides, removeSel, traitClass);
+            return YES;
+        }
+    } @catch (NSException *e) {
+        return NO;
+    }
+    return NO;
+}
+
 /// v1.26 (eighth pass, diagnostic only): shorten a class name for
 /// log lines — Swift class names can be 100+ chars, which would
 /// eat the whole 40-line viewer.
@@ -2036,6 +2134,11 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, weak) UIView *scrollCollapseKeepHiddenAccessory;
 @property (nonatomic, assign) BOOL scrollCollapseKeepHiddenReassertRetryPending;
 @property (nonatomic, assign) BOOL scrollCollapseKeepHiddenReassertIsRetry;
+// v1.30 scroll-trait: last trait value logged by the heartbeat
+// read-back (change-only logging, so a healthy hold stays
+// quiet). -99 = never logged / reset on hold start and restore;
+// -2 = accessory container not found at the last heartbeat.
+@property (nonatomic, assign) NSInteger scrollCollapseTraitLastLogged;
 // v1.26 (thirteenth pass): diagnostic-log switch (settings page).
 // NO by default (v1.26 release: default OFF). When NO, diagLog:
 // records nothing new; the existing lines stay until the user
@@ -2191,6 +2294,12 @@ static NSString *CodaShortClassName(Class cls) {
 - (BOOL)applyKeepCollapsedMinimisedStateWithTabs:(UITabBarController *)tabs scroll:(UIScrollView *)scroll offY:(CGFloat)offY;
 - (void)restoreKeepCollapsedExpandedStateWithTabs:(UITabBarController *)tabs offY:(CGFloat)offY peakY:(CGFloat)peakY reason:(NSString *)reason;
 - (void)reassertKeepCollapsedMinimisedStateWithTabs:(UITabBarController *)tabs;
+- (UIView *)graphicsViewInAccessoryContainer:(UIView *)container;
+- (UIView *)graphicsViewInView:(UIView *)view remaining:(NSInteger *)remaining;
+- (void)logTraitCapabilityProbeForContainer:(UIView *)container;
+- (void)applyTraitInlineForAccessoryContainer:(UIView *)container;
+- (void)removeTraitOverrideForAccessoryContainer:(UIView *)container;
+- (void)reassertTraitInlineForAccessoryContainer:(UIView *)container;
 - (void)foregroundAutoTapCurrentTab;
 - (void)collectTabButtonsInView:(UIView *)view into:(NSMutableArray<UIControl *> *)out remaining:(NSInteger *)remaining;
 - (BOOL)isPortraitInterface;
@@ -3004,8 +3113,12 @@ static NSString *CodaShortClassName(Class cls) {
 
 /// Apply the native minimised state for the hold. Resolves the
 /// four views (cached from the hold, validated, else a fresh
-/// walk), then sets the platter swap only: item platter hidden,
+/// walk), then sets the platter swap: item platter hidden,
 /// compact platter shown, tab bar NOT hidden with alpha 1.0.
+/// v1.30 scroll-trait: it also flips the accessory container's
+/// trait override to Inline, so Coda's mini player renders its
+/// compact layout (play only) — the trait, not the frame, decides
+/// the layout (proven from Coda 0.1.6 source).
 /// v1.30 keep-collapsed 3 (KC3 rank 3a): the wrapper/accessory
 /// frames are NOT shifted any more — layout resets them
 /// continuously, so fighting for the 7pt costs flicker; the
@@ -3056,6 +3169,17 @@ static NSString *CodaShortClassName(Class cls) {
     if (!accessory) {
         [self diagLog:@"FG KC2 no accessory"];
     }
+    // v1.30 scroll-trait: flip the accessory's trait to Inline so
+    // Coda's SwiftUI mini player renders compact (play only).
+    // The trait — not the frame — decides the layout (proven from
+    // Coda 0.1.6 source). No frame is moved here; the compact
+    // pill renders at the expanded position, not inline.
+    if (!accessory) {
+        [self diagLog:@"FG TRAIT no container"];
+    } else {
+        [self logTraitCapabilityProbeForContainer:accessory];
+        [self applyTraitInlineForAccessoryContainer:accessory];
+    }
     [self diagLog:@"FG KC2 hold sel=%ld scroll=0x%lx offY=%.0f item=%d->%d compact=%d->%d tabBar=%d/%.1f->%d/%.1f wrap=%.0fx%.0f@%.0f->%.0fx%.0f@%.0f acc=%.0fx%.0f@%.0f->%.0fx%.0f@%.0f accInWrap=%d hold=1",
         (long)tabs.selectedIndex, (unsigned long)(uintptr_t)scroll,
         offY, (int)itemBefore, (int)itemPlatter.hidden, (int)compactBefore, (int)compactPlatter.hidden,
@@ -3072,8 +3196,9 @@ static NSString *CodaShortClassName(Class cls) {
 /// shown, compact platter hidden, tab bar untouched (it was never
 /// hidden, so there is nothing to un-hide). KC3 rank 3a: the
 /// frames were never shifted, so there is nothing to restore
-/// there either — they are read for the log only. Clears the hold
-/// flag and the cached bottom views. reason is logged
+/// there either — they are read for the log only. v1.30
+/// scroll-trait: the Inline trait override is removed here too.
+/// Clears the hold flag and the cached bottom views. reason is logged
 /// ("scroll-up", "top", "no-scroll", "style/orientation",
 /// "rotation"). Main thread only.
 - (void)restoreKeepCollapsedExpandedStateWithTabs:(UITabBarController *)tabs offY:(CGFloat)offY peakY:(CGFloat)peakY reason:(NSString *)reason {
@@ -3090,6 +3215,16 @@ static NSString *CodaShortClassName(Class cls) {
     // frames were never shifted, so there is nothing to restore.
     CGRect wrapAfter = wrapBefore;
     CGRect accAfter = accBefore;
+    // v1.30 scroll-trait: remove the Inline override so the player
+    // renders full again while the bar is expanded. Mandatory —
+    // a stale Inline override would force the player compact
+    // under the expanded bar.
+    if (accessory) {
+        [self removeTraitOverrideForAccessoryContainer:accessory];
+    } else {
+        [self diagLog:@"FG TRAIT restore no container"];
+    }
+    self.scrollCollapseTraitLastLogged = -99;
     self.scrollCollapseKeepHidden = NO;
     self.scrollCollapseKeepHiddenItemPlatter = nil;
     self.scrollCollapseKeepHiddenCompactPlatter = nil;
@@ -3112,6 +3247,8 @@ static NSString *CodaShortClassName(Class cls) {
 /// stays quiet. Never hides the tab bar. KC3 rank 3a: the frames
 /// are NOT re-asserted — layout resets them continuously and the
 /// player stays at full height; only the platter swap is held.
+/// v1.30 scroll-trait: the Inline trait override is re-asserted
+/// here too (same heartbeat), with a change-only read-back log.
 /// KC3 rank 2: a failed find schedules ONE prompt retry (0.4s)
 /// instead of waiting for the next heartbeat — a miss is usually
 /// transient hierarchy flux.
@@ -3159,6 +3296,108 @@ static NSString *CodaShortClassName(Class cls) {
     // only the platter swap is held.
     if (drifted) {
         [self diagLog:@"FG KC2 reassert %@", what];
+    }
+    // v1.30 scroll-trait: re-assert the Inline override while
+    // holding — UIKit or a SwiftUI re-render can drop it — and
+    // log the read-back only when it changed, so a healthy hold
+    // stays quiet.
+    [self reassertTraitInlineForAccessoryContainer:accessory];
+}
+
+/// v1.30 scroll-trait: the SwiftUI graphics view inside the
+/// accessory container (class suffix _UIGraphicsView), for the
+/// log only. Bounded walk (200 nodes); nil when not found.
+- (UIView *)graphicsViewInAccessoryContainer:(UIView *)container {
+    if (!container) return nil;
+    NSInteger remaining = 200;
+    return [self graphicsViewInView:container remaining:&remaining];
+}
+
+- (UIView *)graphicsViewInView:(UIView *)view remaining:(NSInteger *)remaining {
+    if (!view || *remaining <= 0) return nil;
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0) return nil;
+        (*remaining)--;
+        if ([NSStringFromClass([sub class]) hasSuffix:@"_UIGraphicsView"]) return sub;
+        UIView *found = [self graphicsViewInView:sub remaining:remaining];
+        if (found) return found;
+    }
+    return nil;
+}
+
+/// v1.30 scroll-trait: capability probe, logged once per hold
+/// (once per foreground return at most): which trait-override
+/// setters exist on the container's traitOverrides, whether
+/// removeTrait: exists, and whether the trait is readable from
+/// the trait collection. Runtime checks only — the iOS 18 SDK
+/// build has no iOS 26 symbols.
+- (void)logTraitCapabilityProbeForContainer:(UIView *)container {
+    id overrides = CodaTraitOverridesForView(container);
+    BOOL setEnv = overrides && [overrides respondsToSelector:NSSelectorFromString(@"setTabAccessoryEnvironment:")];
+    BOOL setInt = overrides && [overrides respondsToSelector:NSSelectorFromString(@"setNSIntegerValue:forTrait:")];
+    BOOL remove = overrides && [overrides respondsToSelector:NSSelectorFromString(@"removeTrait:")];
+    BOOL readTrait = NO;
+    if (container) {
+        id traits = container.traitCollection;
+        readTrait = traits && [traits respondsToSelector:NSSelectorFromString(@"tabAccessoryEnvironment")];
+    }
+    [self diagLog:@"FG TRAIT probe setEnv=%d setInt=%d remove=%d readTrait=%d overrides=%@",
+        (int)setEnv, (int)setInt, (int)remove, (int)readTrait, overrides ? @"1" : @"0"];
+}
+
+/// v1.30 scroll-trait: set the Inline override on the accessory
+/// container and log the result: trait before -> after (read from
+/// the trait collection, never from the overrides object), which
+/// setter ran, and the container + graphics-view frames (expected
+/// UNCHANGED — this proves trait and frame are independent).
+/// No frame is moved.
+- (void)applyTraitInlineForAccessoryContainer:(UIView *)container {
+    NSInteger traitBefore = CodaTabAccessoryEnvironmentForView(container);
+    NSString *setter = CodaSetTabAccessoryEnvironmentInlineForContainer(container);
+    NSInteger traitAfter = CodaTabAccessoryEnvironmentForView(container);
+    self.scrollCollapseTraitLastLogged = traitAfter;
+    UIView *gfx = [self graphicsViewInAccessoryContainer:container];
+    CGRect accFrame = container.frame;
+    CGRect gfxFrame = gfx ? gfx.frame : CGRectZero;
+    [self diagLog:@"FG TRAIT hold trait=%ld->%ld setter=%@ acc=%.0fx%.0f@%.0f gfx=%.0fx%.0f@%.0f",
+        (long)traitBefore, (long)traitAfter, setter,
+        accFrame.size.width, accFrame.size.height, accFrame.origin.y,
+        gfxFrame.size.width, gfxFrame.size.height, gfxFrame.origin.y];
+}
+
+/// v1.30 scroll-trait: remove the Inline override so the player
+/// renders full again while the bar is expanded. Logs the trait
+/// after removal (expected back to 2).
+- (void)removeTraitOverrideForAccessoryContainer:(UIView *)container {
+    BOOL removed = CodaRemoveTabAccessoryEnvironmentOverrideForContainer(container);
+    NSInteger traitAfter = CodaTabAccessoryEnvironmentForView(container);
+    [self diagLog:@"FG TRAIT restore trait=%ld removed=%d", (long)traitAfter, (int)removed];
+}
+
+/// v1.30 scroll-trait: heartbeat re-assert of the Inline override
+/// while holding. UIKit or a SwiftUI re-render can drop the
+/// override; if the trait is no longer Inline, set it again and
+/// log the repair. The read-back is logged only when it changed
+/// since the last log, so a healthy hold stays quiet. container
+/// may be nil (logged once as no container).
+- (void)reassertTraitInlineForAccessoryContainer:(UIView *)container {
+    if (!container) {
+        if (self.scrollCollapseTraitLastLogged != -2) {
+            [self diagLog:@"FG TRAIT hb no container"];
+            self.scrollCollapseTraitLastLogged = -2;
+        }
+        return;
+    }
+    NSInteger traitNow = CodaTabAccessoryEnvironmentForView(container);
+    if (traitNow >= 0 && traitNow != 3) {
+        NSString *setter = CodaSetTabAccessoryEnvironmentInlineForContainer(container);
+        NSInteger traitAfter = CodaTabAccessoryEnvironmentForView(container);
+        [self diagLog:@"FG TRAIT reassert trait=%ld->%ld setter=%@", (long)traitNow, (long)traitAfter, setter];
+        traitNow = traitAfter;
+    }
+    if (traitNow != self.scrollCollapseTraitLastLogged) {
+        [self diagLog:@"FG TRAIT hb trait=%ld", (long)traitNow];
+        self.scrollCollapseTraitLastLogged = traitNow;
     }
 }
 
