@@ -2014,6 +2014,28 @@ static NSString *CodaShortClassName(Class cls) {
 // when the offset moved >100pt since the last dump or the tab
 // changed, so the ring is not flooded.
 @property (nonatomic, strong) NSMutableArray<NSString *> *diagLogLines;
+// v1.30 keep-collapsed 2 (KC2): YES while the native minimised
+// look is held after a foreground return because the content was
+// already scrolled down; peakY is the deepest offset seen while
+// holding, so scrolling back up restores the expanded look.
+// v1.30 keep-collapsed 3 (KC3): the four cached bottom views
+// (weak — they die with the hierarchy) so the reassert does not
+// have to re-walk the whole tree; they are validated before use
+// and a stale cache falls back to a re-walk. The retry flags
+// bound the prompt reassert retry to one shot (see
+// reassertKeepCollapsedMinimisedStateWithTabs:). The wrapper /
+// accessory frames are NOT shifted any more (KC3 rank 3a):
+// layout resets them continuously, so fighting for the 7pt costs
+// flicker and the player stays at full height; the capsule is
+// held by the platter swap, which does stick.
+@property (nonatomic, assign) BOOL scrollCollapseKeepHidden;
+@property (nonatomic, assign) CGFloat scrollCollapseKeepHiddenPeakY;
+@property (nonatomic, weak) UIView *scrollCollapseKeepHiddenItemPlatter;
+@property (nonatomic, weak) UIView *scrollCollapseKeepHiddenCompactPlatter;
+@property (nonatomic, weak) UIView *scrollCollapseKeepHiddenWrapper;
+@property (nonatomic, weak) UIView *scrollCollapseKeepHiddenAccessory;
+@property (nonatomic, assign) BOOL scrollCollapseKeepHiddenReassertRetryPending;
+@property (nonatomic, assign) BOOL scrollCollapseKeepHiddenReassertIsRetry;
 // v1.26 (thirteenth pass): diagnostic-log switch (settings page).
 // NO by default (v1.26 release: default OFF). When NO, diagLog:
 // records nothing new; the existing lines stay until the user
@@ -2162,6 +2184,13 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)traceStop;
 - (void)traceShowNowPlayingTick;
 - (void)traceRunSymbolScanOnce;
+- (void)foregroundKeepCollapsedIfScrolled;
+- (void)findKeepCollapsedBottomViewsInView:(UIView *)view remaining:(NSInteger *)remaining itemPlatter:(UIView **)itemPlatter compactPlatter:(UIView **)compactPlatter wrapper:(UIView **)wrapper accessory:(UIView **)accessory;
+- (void)keepCollapsedBottomViewsForTabs:(UITabBarController *)tabs itemPlatter:(UIView **)itemPlatter compactPlatter:(UIView **)compactPlatter wrapper:(UIView **)wrapper accessory:(UIView **)accessory;
+- (BOOL)isView:(UIView *)view descendantOfView:(UIView *)ancestor;
+- (BOOL)applyKeepCollapsedMinimisedStateWithTabs:(UITabBarController *)tabs scroll:(UIScrollView *)scroll offY:(CGFloat)offY;
+- (void)restoreKeepCollapsedExpandedStateWithTabs:(UITabBarController *)tabs offY:(CGFloat)offY peakY:(CGFloat)peakY reason:(NSString *)reason;
+- (void)reassertKeepCollapsedMinimisedStateWithTabs:(UITabBarController *)tabs;
 - (void)foregroundAutoTapCurrentTab;
 - (void)collectTabButtonsInView:(UIView *)view into:(NSMutableArray<UIControl *> *)out remaining:(NSInteger *)remaining;
 - (BOOL)isPortraitInterface;
@@ -2215,7 +2244,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.29";
+    self.title = @"CodaTweak v1.30";
     return self;
 }
 
@@ -2716,7 +2745,12 @@ static NSString *CodaShortClassName(Class cls) {
         __weak typeof(strongSelf) weakTap = strongSelf;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             __strong typeof(weakTap) strongTap = weakTap;
-            if (strongTap) [strongTap foregroundAutoTapCurrentTab];
+            if (!strongTap) return;
+            // v1.30 keep-collapsed 2 (KC2): hold the native
+            // minimised look when the content is already scrolled
+            // down, before the (no-op) auto-tap.
+            [strongTap foregroundKeepCollapsedIfScrolled];
+            [strongTap foregroundAutoTapCurrentTab];
         });
     }];
 }
@@ -2803,6 +2837,328 @@ static NSString *CodaShortClassName(Class cls) {
         }
     } @catch (NSException *e) {
         [self diagLog:@"FG auto-tap failed sel=%ld %@", (long)sel, e.reason ?: @"?"];
+    }
+}
+
+/// v1.30 keep-collapsed 2 (KC2): reproduce the NATIVE minimised
+/// state on a foreground return, instead of hiding the tab bar.
+///
+/// Method B (exp/v130-scroll-keepcollapsed, 1432012d) called the
+/// iOS 26 setTabBarHidden API, which hides the WHOLE UITabBar
+/// — including the 48x48 minimised capsule that lives inside it —
+/// so the left small button was gone ("左边的小按钮没有了",
+/// "治标不治本"). The native minimised state is a TRANSFORM, not
+/// a hide. From her DUMPs (420x912 screen):
+///   expanded:  wrapper 420x139 @y=773, UITabBar 420x83 @y=829
+///              hid=0, item platter hid=0, compact platter hid=1
+///   minimised: wrapper 420x132 @y=780, UITabBar 420x83 @y=829
+///              hid=0, item platter hid=1, compact platter hid=0
+/// So the native state is: item platter hidden, compact platter
+/// shown, UITabBar itself NOT hidden (hid=0, alpha 1.0), and the
+/// container wrapper's top moved down 7pt (139->132, 773->780) —
+/// that 7pt is the mini player shrinking down ("播放器是往下缩了").
+/// isTabBarHidden is NO in both states: the native minimise does
+/// NOT go through setTabBarHidden. This build sets exactly the
+/// native state (platters + wrapper frame + accessory frame when
+/// it is not inside the wrapper) and never calls the tab-bar
+/// hide API. It does NOT fix the detached scroll
+/// observation (all direct reconnection routes are proven dead on
+/// device); it holds the minimised look until she scrolls back
+/// up, exactly as method B held the hide. Only in scroll-collapse
+/// style and portrait; never while a sheet is presented; never
+/// when the content is near the top or when no scroll view can be
+/// found. The hold is released by maintainScrollCollapse (1s
+/// heartbeat + every page appearance) when the user scrolls back
+/// up, and on style change / rotation to landscape.
+- (void)foregroundKeepCollapsedIfScrolled {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self foregroundKeepCollapsedIfScrolled]; });
+        return;
+    }
+    if (!self.enabled) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface]) {
+        [self diagLog:@"FG KC2 skipped landscape"];
+        return;
+    }
+    if (![self refreshTabBarController]) {
+        [self diagLog:@"FG KC2 no live tabs"];
+        return;
+    }
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !tabs.tabBar) {
+        [self diagLog:@"FG KC2 no tab bar"];
+        return;
+    }
+    // Do not touch the bar under a presented sheet (Now Playing,
+    // Settings…).
+    if (tabs.presentedViewController) {
+        [self diagLog:@"FG KC2 skipped sheet=%@", CodaShortClassName([tabs.presentedViewController class])];
+        return;
+    }
+    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+    if (!scroll) {
+        [self diagLog:@"FG KC2 no scroll view sel=%ld", (long)tabs.selectedIndex];
+        return;
+    }
+    CGFloat offY = scroll.contentOffset.y;
+    // Native minimise hides after ~24pt of scroll down; hold only
+    // when clearly past it, so a return at the top never touches
+    // the bar.
+    if (offY <= 24.0) {
+        [self diagLog:@"FG KC2 skip offY=%.0f (near top)", offY];
+        return;
+    }
+    if (![self applyKeepCollapsedMinimisedStateWithTabs:tabs scroll:scroll offY:offY]) {
+        return;
+    }
+    self.scrollCollapseKeepHidden = YES;
+    self.scrollCollapseKeepHiddenPeakY = offY;
+}
+
+/// Bounded recursive walk of tabs.view collecting the four views
+/// the native minimised state touches. Class matching is by
+/// suffix, like isPlatterView:. The item platter is checked first
+/// so it can never be mistaken for the compact platter. Stops
+/// early once all four are found. remaining bounds the walk
+/// (3000 nodes, same as the bottom-zone dump) so a weird
+/// hierarchy cannot spin. v1.30 keep-collapsed 3 (KC3 rank 1b):
+/// UIScrollView subtrees are skipped, exactly as the bottom-zone
+/// dump does — the four target views are never inside a scroll
+/// view, and walking the content tree is what made the finder
+/// miss the compact platter during hierarchy flux.
+- (void)findKeepCollapsedBottomViewsInView:(UIView *)view remaining:(NSInteger *)remaining itemPlatter:(UIView **)itemPlatter compactPlatter:(UIView **)compactPlatter wrapper:(UIView **)wrapper accessory:(UIView **)accessory {
+    if (!view || *remaining <= 0) return;
+    if (*itemPlatter && *compactPlatter && *wrapper && *accessory) return;
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0) return;
+        if (*itemPlatter && *compactPlatter && *wrapper && *accessory) return;
+        (*remaining)--;
+        if ([sub isKindOfClass:[UIScrollView class]]) continue;
+        NSString *name = NSStringFromClass([sub class]);
+        if (!*itemPlatter && [name hasSuffix:@"_UITabBarItemPlatterView"]) {
+            *itemPlatter = sub;
+        } else if (!*compactPlatter && [name hasSuffix:@"_UITabBarPlatterView"]) {
+            *compactPlatter = sub;
+        } else if (!*wrapper && [name hasSuffix:@"_UITabBarContainerWrapperView"]) {
+            *wrapper = sub;
+        } else if (!*accessory && [name hasSuffix:@"_UITabAccessoryContainer"]) {
+            *accessory = sub;
+        }
+        [self findKeepCollapsedBottomViewsInView:sub remaining:remaining itemPlatter:itemPlatter compactPlatter:compactPlatter wrapper:wrapper accessory:accessory];
+    }
+}
+
+/// KC3 rank 1b: resolve the four bottom views for a hold
+/// operation, preferring the cache from the successful hold.
+/// A cached pointer is used only when it is still in the live
+/// hierarchy (a descendant of tabs.view) and its class suffix
+/// still matches; anything stale falls back to a full re-walk,
+/// which refreshes the cache. NEVER set properties on an
+/// unvalidated cached pointer.
+- (void)keepCollapsedBottomViewsForTabs:(UITabBarController *)tabs itemPlatter:(UIView **)itemPlatter compactPlatter:(UIView **)compactPlatter wrapper:(UIView **)wrapper accessory:(UIView **)accessory {
+    *itemPlatter = nil; *compactPlatter = nil; *wrapper = nil; *accessory = nil;
+    if (!tabs || !tabs.view) return;
+    UIView *cachedItem = self.scrollCollapseKeepHiddenItemPlatter;
+    UIView *cachedCompact = self.scrollCollapseKeepHiddenCompactPlatter;
+    BOOL itemOK = cachedItem && [self isView:cachedItem descendantOfView:tabs.view] &&
+        [NSStringFromClass([cachedItem class]) hasSuffix:@"_UITabBarItemPlatterView"];
+    BOOL compactOK = cachedCompact && [self isView:cachedCompact descendantOfView:tabs.view] &&
+        [NSStringFromClass([cachedCompact class]) hasSuffix:@"_UITabBarPlatterView"];
+    if (itemOK && compactOK) {
+        *itemPlatter = cachedItem;
+        *compactPlatter = cachedCompact;
+        UIView *cachedWrapper = self.scrollCollapseKeepHiddenWrapper;
+        if (cachedWrapper && [self isView:cachedWrapper descendantOfView:tabs.view] &&
+            [NSStringFromClass([cachedWrapper class]) hasSuffix:@"_UITabBarContainerWrapperView"]) {
+            *wrapper = cachedWrapper;
+        }
+        UIView *cachedAccessory = self.scrollCollapseKeepHiddenAccessory;
+        if (cachedAccessory && [self isView:cachedAccessory descendantOfView:tabs.view] &&
+            [NSStringFromClass([cachedAccessory class]) hasSuffix:@"_UITabAccessoryContainer"]) {
+            *accessory = cachedAccessory;
+        }
+        return;
+    }
+    NSInteger remaining = 3000;
+    [self findKeepCollapsedBottomViewsInView:tabs.view remaining:&remaining itemPlatter:itemPlatter compactPlatter:compactPlatter wrapper:wrapper accessory:accessory];
+    // Refresh the cache from a fresh walk (even a partial find:
+    // a nil slot simply fails validation next time).
+    self.scrollCollapseKeepHiddenItemPlatter = *itemPlatter;
+    self.scrollCollapseKeepHiddenCompactPlatter = *compactPlatter;
+    self.scrollCollapseKeepHiddenWrapper = *wrapper;
+    self.scrollCollapseKeepHiddenAccessory = *accessory;
+}
+
+/// YES when view is ancestor itself or inside ancestor's subtree
+/// (walks the superview chain). Decides whether the accessory
+/// moves with the wrapper (it is inside it) or needs its own
+/// shift.
+- (BOOL)isView:(UIView *)view descendantOfView:(UIView *)ancestor {
+    if (!view || !ancestor) return NO;
+    for (UIView *v = view; v; v = v.superview) {
+        if (v == ancestor) return YES;
+    }
+    return NO;
+}
+
+/// Apply the native minimised state for the hold. Resolves the
+/// four views (cached from the hold, validated, else a fresh
+/// walk), then sets the platter swap only: item platter hidden,
+/// compact platter shown, tab bar NOT hidden with alpha 1.0.
+/// v1.30 keep-collapsed 3 (KC3 rank 3a): the wrapper/accessory
+/// frames are NOT shifted any more — layout resets them
+/// continuously, so fighting for the 7pt costs flicker; the
+/// player stays at full height and only the platters carry the
+/// minimised look. The frames are still READ for the log, so the
+/// log shows the frame state. Returns YES when the platter swap
+/// was applied. A missing platter is a logged failure: nothing
+/// is applied and the tab bar is NEVER hidden as a fallback. A
+/// missing wrapper/accessory is logged but does not block the
+/// platter swap (the capsule is the critical part). Main thread
+/// only; callers guarantee the guards.
+- (BOOL)applyKeepCollapsedMinimisedStateWithTabs:(UITabBarController *)tabs scroll:(UIScrollView *)scroll offY:(CGFloat)offY {
+    UIView *itemPlatter = nil, *compactPlatter = nil, *wrapper = nil, *accessory = nil;
+    [self keepCollapsedBottomViewsForTabs:tabs itemPlatter:&itemPlatter compactPlatter:&compactPlatter wrapper:&wrapper accessory:&accessory];
+    if (!itemPlatter || !compactPlatter) {
+        [self diagLog:@"FG KC2 failed no platter item=%@ compact=%@ wrap=%@ acc=%@",
+            itemPlatter ? @"1" : @"0", compactPlatter ? @"1" : @"0",
+            wrapper ? @"1" : @"0", accessory ? @"1" : @"0"];
+        return NO;
+    }
+    // Before values (for the log only — KC3 rank 3a: frames are
+    // read, never set).
+    BOOL itemBefore = itemPlatter.hidden;
+    BOOL compactBefore = compactPlatter.hidden;
+    BOOL tabBarBefore = tabs.tabBar.hidden;
+    CGFloat tabBarAlphaBefore = tabs.tabBar.alpha;
+    CGRect wrapBefore = wrapper ? wrapper.frame : CGRectZero;
+    CGRect accBefore = accessory ? accessory.frame : CGRectZero;
+    BOOL accInWrap = [self isView:accessory descendantOfView:wrapper];
+    // The platter swap: the native minimised state.
+    itemPlatter.hidden = YES;
+    compactPlatter.hidden = NO;
+    // The tab bar itself is NEVER hidden: the compact capsule
+    // lives inside it, and hiding it hides the capsule — that
+    // was method B's defect.
+    tabs.tabBar.hidden = NO;
+    tabs.tabBar.alpha = 1.0;
+    // KC3 rank 3a: NO frame shift. The wrapper top would move
+    // down 7pt in the native minimised state (139->132, 773->780
+    // on a 420x912 screen), but layout resets it continuously,
+    // so the player stays at full height here. The frames are
+    // read for the log below, not set.
+    CGRect wrapAfter = wrapBefore;
+    CGRect accAfter = accBefore;
+    if (!wrapper) {
+        [self diagLog:@"FG KC2 no wrapper (platters only)"];
+    }
+    if (!accessory) {
+        [self diagLog:@"FG KC2 no accessory"];
+    }
+    [self diagLog:@"FG KC2 hold sel=%ld scroll=0x%lx offY=%.0f item=%d->%d compact=%d->%d tabBar=%d/%.1f->%d/%.1f wrap=%.0fx%.0f@%.0f->%.0fx%.0f@%.0f acc=%.0fx%.0f@%.0f->%.0fx%.0f@%.0f accInWrap=%d hold=1",
+        (long)tabs.selectedIndex, (unsigned long)(uintptr_t)scroll,
+        offY, (int)itemBefore, (int)itemPlatter.hidden, (int)compactBefore, (int)compactPlatter.hidden,
+        (int)tabBarBefore, tabBarAlphaBefore, (int)tabs.tabBar.hidden, tabs.tabBar.alpha,
+        wrapBefore.size.width, wrapBefore.size.height, wrapBefore.origin.y,
+        wrapAfter.size.width, wrapAfter.size.height, wrapAfter.origin.y,
+        accBefore.size.width, accBefore.size.height, accBefore.origin.y,
+        accAfter.size.width, accAfter.size.height, accAfter.origin.y,
+        (int)accInWrap];
+    return YES;
+}
+
+/// Restore the expanded state for the hold release: item platter
+/// shown, compact platter hidden, tab bar untouched (it was never
+/// hidden, so there is nothing to un-hide). KC3 rank 3a: the
+/// frames were never shifted, so there is nothing to restore
+/// there either — they are read for the log only. Clears the hold
+/// flag and the cached bottom views. reason is logged
+/// ("scroll-up", "top", "no-scroll", "style/orientation",
+/// "rotation"). Main thread only.
+- (void)restoreKeepCollapsedExpandedStateWithTabs:(UITabBarController *)tabs offY:(CGFloat)offY peakY:(CGFloat)peakY reason:(NSString *)reason {
+    UIView *itemPlatter = nil, *compactPlatter = nil, *wrapper = nil, *accessory = nil;
+    [self keepCollapsedBottomViewsForTabs:tabs itemPlatter:&itemPlatter compactPlatter:&compactPlatter wrapper:&wrapper accessory:&accessory];
+    BOOL itemBefore = itemPlatter ? itemPlatter.hidden : NO;
+    BOOL compactBefore = compactPlatter ? compactPlatter.hidden : NO;
+    CGRect wrapBefore = wrapper ? wrapper.frame : CGRectZero;
+    CGRect accBefore = accessory ? accessory.frame : CGRectZero;
+    if (itemPlatter) itemPlatter.hidden = NO;
+    if (compactPlatter) compactPlatter.hidden = YES;
+    // Never touch tabs.tabBar.hidden here either: the hold never
+    // hid it, so there is nothing to un-hide. KC3 rank 3a: the
+    // frames were never shifted, so there is nothing to restore.
+    CGRect wrapAfter = wrapBefore;
+    CGRect accAfter = accBefore;
+    self.scrollCollapseKeepHidden = NO;
+    self.scrollCollapseKeepHiddenItemPlatter = nil;
+    self.scrollCollapseKeepHiddenCompactPlatter = nil;
+    self.scrollCollapseKeepHiddenWrapper = nil;
+    self.scrollCollapseKeepHiddenAccessory = nil;
+    [self diagLog:@"FG KC2 restore %@ offY=%.0f peak=%.0f item=%d->%d compact=%d->%d wrap=%.0fx%.0f@%.0f->%.0fx%.0f@%.0f acc=%.0fx%.0f@%.0f->%.0fx%.0f@%.0f hold=0",
+        reason, offY, peakY,
+        (int)itemBefore, (int)(itemPlatter ? itemPlatter.hidden : NO),
+        (int)compactBefore, (int)(compactPlatter ? compactPlatter.hidden : NO),
+        wrapBefore.size.width, wrapBefore.size.height, wrapBefore.origin.y,
+        wrapAfter.size.width, wrapAfter.size.height, wrapAfter.origin.y,
+        accBefore.size.width, accBefore.size.height, accBefore.origin.y,
+        accAfter.size.width, accAfter.size.height, accAfter.origin.y];
+}
+
+/// Re-assert the minimised state while a hold is active (1s
+/// heartbeat + every page appearance). A SwiftUI re-render can
+/// put the platters back behind our back, so re-apply them — but
+/// only log when something actually drifted, so a healthy hold
+/// stays quiet. Never hides the tab bar. KC3 rank 3a: the frames
+/// are NOT re-asserted — layout resets them continuously and the
+/// player stays at full height; only the platter swap is held.
+/// KC3 rank 2: a failed find schedules ONE prompt retry (0.4s)
+/// instead of waiting for the next heartbeat — a miss is usually
+/// transient hierarchy flux.
+- (void)reassertKeepCollapsedMinimisedStateWithTabs:(UITabBarController *)tabs {
+    UIView *itemPlatter = nil, *compactPlatter = nil, *wrapper = nil, *accessory = nil;
+    [self keepCollapsedBottomViewsForTabs:tabs itemPlatter:&itemPlatter compactPlatter:&compactPlatter wrapper:&wrapper accessory:&accessory];
+    if (!itemPlatter || !compactPlatter) {
+        [self diagLog:@"FG KC2 reassert no platter item=%@ compact=%@",
+            itemPlatter ? @"1" : @"0", compactPlatter ? @"1" : @"0"];
+        // v1.30 keep-collapsed 3 (KC3 rank 2): a miss is usually
+        // transient hierarchy flux (e.g. a modal presenting),
+        // and the next heartbeat is a full second away — schedule
+        // ONE prompt retry after the hierarchy settles instead
+        // of waiting for it. Exactly one retry per failure: the
+        // retry's own reassert never schedules another.
+        if (!self.scrollCollapseKeepHiddenReassertIsRetry && !self.scrollCollapseKeepHiddenReassertRetryPending) {
+            self.scrollCollapseKeepHiddenReassertRetryPending = YES;
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf.scrollCollapseKeepHiddenReassertRetryPending = NO;
+                if (!strongSelf.scrollCollapseKeepHidden || !strongSelf.tabBarController) return;
+                if (![[strongSelf readStyle] isEqualToString:kStyleScrollCollapse] || ![strongSelf isPortraitInterface]) return;
+                UIScrollView *scroll = [strongSelf mainScrollViewForSelectedTab];
+                CGFloat offY = scroll ? scroll.contentOffset.y : 0.0;
+                if (!scroll || offY < 24.0 || offY < strongSelf.scrollCollapseKeepHiddenPeakY - 8.0) return;
+                [strongSelf diagLog:@"FG KC2 reassert retry"];
+                strongSelf.scrollCollapseKeepHiddenReassertIsRetry = YES;
+                [strongSelf reassertKeepCollapsedMinimisedStateWithTabs:strongSelf.tabBarController];
+                strongSelf.scrollCollapseKeepHiddenReassertIsRetry = NO;
+            });
+        }
+        return;
+    }
+    BOOL drifted = NO;
+    NSMutableString *what = [NSMutableString string];
+    BOOL itemDrifted = !itemPlatter.hidden;
+    if (itemDrifted) { itemPlatter.hidden = YES; drifted = YES; [what appendString:@"item "]; }
+    if (compactPlatter.hidden) { compactPlatter.hidden = NO; drifted = YES; [what appendString:@"compact "]; }
+    if (tabs.tabBar.hidden) { tabs.tabBar.hidden = NO; drifted = YES; [what appendString:@"tabBar "]; }
+    if (tabs.tabBar.alpha < 1.0) { tabs.tabBar.alpha = 1.0; drifted = YES; [what appendString:@"alpha "]; }
+    // KC3 rank 3a: no frame re-assert. Layout resets the wrapper
+    // frame continuously; the player stays at full height and
+    // only the platter swap is held.
+    if (drifted) {
+        [self diagLog:@"FG KC2 reassert %@", what];
     }
 }
 
@@ -3259,9 +3615,54 @@ static NSString *CodaShortClassName(Class cls) {
         return;
     }
     if (!self.enabled || !self.tabBarController) return;
-    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
-    // v10: portrait only — never re-assert .onScrollDown in landscape.
-    if (![self isPortraitInterface]) return;
+    // v1.30 keep-collapsed 2 (KC2): if the style changed away
+    // from scrollCollapse, or the interface rotated to landscape,
+    // while a hold was active, restore the expanded native state
+    // and drop the hold. Unlike method B (whose hide was owned by
+    // applyCurrentStyle), the platter/frame state here is OURS,
+    // so it must be restored here — leaving it minimised under a
+    // different style would show the compact capsule where the
+    // new style expects the full bar.
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse] || ![self isPortraitInterface]) {
+        if (self.scrollCollapseKeepHidden) {
+            UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+            CGFloat offY = scroll ? scroll.contentOffset.y : 0.0;
+            [self restoreKeepCollapsedExpandedStateWithTabs:self.tabBarController offY:offY peakY:self.scrollCollapseKeepHiddenPeakY reason:@"style/orientation"];
+        }
+        if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+        // v10: portrait only — never re-assert .onScrollDown in landscape.
+        return;
+    }
+    // v1.30 keep-collapsed 2 release: while a hold is active, the
+    // native scroll observation is detached, so scrolling up
+    // cannot restore the bar on its own. Watch the offset here
+    // (1s heartbeat + every page appearance): restore the
+    // expanded state when the user scrolls back up — more than
+    // ~8pt up from the deepest point (the native minimise's own
+    // restore rule) or back near the top — and clear the hold.
+    // Scrolling down further just moves the peak. While still
+    // deep, re-assert the minimised state: a SwiftUI re-render
+    // can put the platters back behind our back (the
+    // re-assert logs only when something actually drifted). If
+    // no scroll view can be found while holding, restore instead
+    // — never hold the minimised look when the offset cannot be
+    // judged.
+    if (self.scrollCollapseKeepHidden) {
+        UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+        if (!scroll) {
+            [self restoreKeepCollapsedExpandedStateWithTabs:self.tabBarController offY:0.0 peakY:self.scrollCollapseKeepHiddenPeakY reason:@"no-scroll"];
+        } else {
+            CGFloat offY = scroll.contentOffset.y;
+            if (offY > self.scrollCollapseKeepHiddenPeakY) {
+                self.scrollCollapseKeepHiddenPeakY = offY;
+            }
+            if (offY < 24.0 || offY < self.scrollCollapseKeepHiddenPeakY - 8.0) {
+                [self restoreKeepCollapsedExpandedStateWithTabs:self.tabBarController offY:offY peakY:self.scrollCollapseKeepHiddenPeakY reason:(offY < 24.0 ? @"top" : @"scroll-up")];
+            } else {
+                [self reassertKeepCollapsedMinimisedStateWithTabs:self.tabBarController];
+            }
+        }
+    }
     NSInteger current = CodaGetTabBarMinimizeBehavior(self.tabBarController);
     if (current != 2) {
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
@@ -3317,6 +3718,15 @@ static NSString *CodaShortClassName(Class cls) {
         // gone/detached, so a stale twin would never be replaced).
         self.accessoryView = nil;
         self.passthroughTargetView = nil;
+    }
+    // v1.30 keep-collapsed 2 (KC2): rotating to landscape must
+    // restore the expanded native state at once — the heartbeat
+    // would take up to 1s, and until then the landscape tab bar
+    // would show the compact capsule instead of the full bar.
+    if (!portrait && self.scrollCollapseKeepHidden && self.tabBarController) {
+        UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+        CGFloat offY = scroll ? scroll.contentOffset.y : 0.0;
+        [self restoreKeepCollapsedExpandedStateWithTabs:self.tabBarController offY:offY peakY:self.scrollCollapseKeepHiddenPeakY reason:@"rotation"];
     }
     [self applyCurrentStyle];
     if (portrait && !wasPortrait) {
@@ -4545,7 +4955,12 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)startSettingsEntryTimer {
     if (self.settingsEntryTimer) return;
     __weak typeof(self) weakSelf = self;
-    self.settingsEntryTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+    // v1.30 keep-collapsed 3 (KC3 rank 1a): the 1s heartbeat must
+    // fire while the user is scrolling — a default-mode timer is
+    // paused in UITrackingRunLoopMode, so the hold was unprotected
+    // exactly while she scrolled. Create unscheduled and add to
+    // NSRunLoopCommonModes so it fires in default and tracking.
+    self.settingsEntryTimer = [NSTimer timerWithTimeInterval:1.0
                                                               repeats:YES
                                                                 block:^(NSTimer *timer) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -4570,6 +4985,7 @@ static NSString *CodaShortClassName(Class cls) {
         [strongSelf maintainSafariBar];
         [strongSelf removeLeakedPluginBarIfNeeded];
     }];
+    [[NSRunLoop mainRunLoop] addTimer:self.settingsEntryTimer forMode:NSRunLoopCommonModes];
 }
 
 #pragma mark - TRACE BUILD (v1.27 trace): native-tap mechanism trace
