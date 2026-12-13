@@ -2179,13 +2179,16 @@ static NSString *CodaShortClassName(Class cls) {
 // requirements 2026-12-14): momentum/inertia already in
 // motion when the user expands must not re-collapse the
 // bar, but a finger actively sliding/dragging may collapse
-// it directly, even in the same continuous drag. While
-// suppressed and not dragging, the anchor tracks the
-// momentum offset; while dragging, collapse is measured
-// from the anchor exactly like the normal rule.
+// it directly, even in the same continuous drag, and even
+// when the finger catches the page mid-momentum. While
+// suppressed with no finger contact, the anchor tracks the
+// momentum offset; once a finger catches the page the
+// anchor freezes at the catch offset and collapse is
+// measured from it exactly like the normal rule.
 @property (nonatomic, assign) BOOL drawnCollapseSuppressed;
 @property (nonatomic, assign) CGFloat drawnSuppressArmOffset;
 @property (nonatomic, assign) BOOL drawnSuppressHoldLogged;
+@property (nonatomic, assign) BOOL drawnSuppressCatchActive;
 @property (nonatomic, strong) CADisplayLink *drawnDisplayLink;
 @property (nonatomic, strong) CodaPassthroughView *drawnHost;
 @property (nonatomic, strong) UIVisualEffectView *drawnExpandedPlayer;
@@ -9034,6 +9037,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// preserve the state instead (user correction 2026-12-14).
 - (void)drawnDeriveStateFromOffsetWithTrigger:(NSString *)trigger {
     self.drawnCollapseSuppressed = NO;
+    self.drawnSuppressCatchActive = NO;
     CGFloat offset = 0;
     if (![self drawnCurrentOffset:&offset]) {
         [self drawnLogFailure:@"derive-no-scroll"];
@@ -9057,27 +9061,37 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// inertia already in motion at expand time must not
 /// re-collapse the bar, but a finger actively sliding may
 /// collapse it directly — even the same continuous drag
-/// during which another finger tapped the capsule. While
-/// suppressed and NOT dragging, the anchor tracks the
-/// momentum offset; while dragging, collapse is measured
-/// from the anchor exactly like the normal rule.
-/// Finger provably actively dragging THIS scroll view.
-/// isDragging alone is UNRELIABLE here: the user's drawn6 log
-/// (2026-12-14) shows dragging=1 at capsule-tap arm time with
-/// the finger OFF and the page momentum-scrolling, and the
-/// suppression cleared as "active-drag" 0.1s later after +24pt
-/// of momentum travel — on her iOS 27.3 beta 1 SwiftUI scroll
-/// view isDragging does not mean finger-down. The pan gesture
-/// state is the finger evidence (began/changed only while a
-/// touch is driving it; ended/possible during inertia), and
-/// isDecelerating is the momentum evidence. Require both:
-/// pan began/changed AND not decelerating.
+/// during which another finger tapped the capsule, and even
+/// a finger that catches the page mid-momentum and drags.
+/// While suppressed with no finger contact, the anchor
+/// tracks the momentum offset; once a finger catches the
+/// page the anchor freezes at the catch offset and collapse
+/// is measured from it exactly like the normal rule.
+/// Finger provably in contact with / dragging THIS scroll
+/// view. isDragging alone is UNRELIABLE here: the user's
+/// drawn6 log (2026-12-14) shows dragging=1 at capsule-tap
+/// arm time with the finger OFF and the page
+/// momentum-scrolling — on her iOS 27.3 beta 1 SwiftUI
+/// scroll view isDragging does not mean finger-down. Her
+/// drawn7 log shows the trustworthy signals: momentum reads
+/// dragging=1 decel=1 tracking=0 pan=0, an active drag
+/// reads decel=0 tracking=1 pan=2. But requiring
+/// !isDecelerating (drawn7/8) broke the finger-catch case
+/// (user report 2026-12-14 ~04:27): catching the page
+/// mid-momentum and dragging did not collapse until the
+/// inertia stopped and she scrolled again — the decel flag
+/// lingers after the catch (and while it lingered the
+/// anchor kept tracking the offset, so the drag distance
+/// never accumulated). Tracking + pan state discriminate
+/// on their own: momentum has tracking=0 and pan=0, so
+/// either one proving contact is finger evidence, even if
+/// isDecelerating still reads YES.
 - (BOOL)drawnScrollFingerActivelyDragging:(UIScrollView *)scroll {
     if (!scroll) return NO;
     UIGestureRecognizerState pan = scroll.panGestureRecognizer.state;
     BOOL panActive = (pan == UIGestureRecognizerStateBegan ||
                       pan == UIGestureRecognizerStateChanged);
-    return panActive && !scroll.isDecelerating;
+    return scroll.isTracking || panActive;
 }
 
 - (void)drawnArmCollapseSuppressionWithTrigger:(NSString *)trigger
@@ -9086,6 +9100,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnCollapseSuppressed = YES;
     self.drawnSuppressArmOffset = offset;
     self.drawnSuppressHoldLogged = NO;
+    self.drawnSuppressCatchActive = NO;
     [self diagLog:@"FG DRAWN suppress arm trigger=%@ dragging=%d decel=%d tracking=%d pan=%ld finger=%d offY=%.0f",
         trigger, (int)(scroll && scroll.isDragging),
         (int)(scroll && scroll.isDecelerating),
@@ -9179,6 +9194,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         if (self.drawnCollapseSuppressed) {
             self.drawnSuppressArmOffset = offset;
             self.drawnSuppressHoldLogged = NO;
+            self.drawnSuppressCatchActive = NO;
         }
         [self diagLog:@"FG DRAWN preserve navigation collapsed=%d sel=%ld scroll=%p offY=%.0f",
             (int)self.drawnCollapsed, (long)selected, scroll, offset];
@@ -9212,18 +9228,37 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     // "如果有手指继续滑动则可以直接收缩"). Drag state is
     // polled every frame, also in the top zone.
     if (self.drawnCollapseSuppressed) {
-        // Finger evidence, NOT isDragging (drawn6 log proof:
-        // dragging=1 during finger-off momentum). Momentum —
-        // decelerating, or pan not began/changed — can never
-        // collapse here; only a provably active finger can.
+        // Finger evidence from tracking + pan state, NOT
+        // isDragging (drawn6 log proof: dragging=1 during
+        // finger-off momentum) and NOT gated on
+        // !isDecelerating (drawn8 failure: the decel flag
+        // lingers after a mid-momentum finger catch, so the
+        // catch-drag never collapsed). Momentum has
+        // tracking=0 and pan=0 (drawn7 log proof) and can
+        // never collapse here; only finger contact can.
         BOOL dragging = [self drawnScrollFingerActivelyDragging:scroll];
         if (dragging) {
-            // Active finger: normal anchor rule. Anchor tracks
-            // the minimum since expand; scrolling down past
-            // the threshold from it collapses immediately,
-            // even mid-drag. Momentum distance before the
-            // finger touched never counts, because the anchor
-            // tracked the offset while not dragging.
+            // Finger contact — already dragging at expand
+            // time, or catching the page mid-momentum. The
+            // anchor stops tracking the offset here, freezing
+            // at the catch offset (it tracked the momentum
+            // right up to the catch, and was set to the
+            // expand offset if the finger was already
+            // dragging), so momentum distance before the
+            // catch never counts and drag distance after it
+            // always accumulates. Normal anchor rule from
+            // there: minimum since catch/expand, collapse
+            // past the threshold, even if isDecelerating
+            // still reads YES.
+            if (!self.drawnSuppressCatchActive) {
+                self.drawnSuppressCatchActive = YES;
+                [self diagLog:@"FG DRAWN suppress catch offY=%.0f anchor=%.0f dragging=%d decel=%d tracking=%d pan=%ld finger=%d",
+                    offset, self.drawnAnchorOffset,
+                    (int)scroll.isDragging, (int)scroll.isDecelerating,
+                    (int)scroll.isTracking,
+                    (long)scroll.panGestureRecognizer.state,
+                    (int)dragging];
+            }
             if (offset < self.drawnAnchorOffset) {
                 self.drawnAnchorOffset = offset;
             }
@@ -9231,19 +9266,32 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
                 offset - self.drawnAnchorOffset >
                     kDrawnCollapseDistance) {
                 self.drawnCollapseSuppressed = NO;
-                [self diagLog:@"FG DRAWN suppress clear active-drag offY=%.0f anchor=%.0f dragging=%d decel=%d tracking=%d pan=%ld suppressed=1",
+                self.drawnSuppressCatchActive = NO;
+                [self diagLog:@"FG DRAWN suppress clear active-drag offY=%.0f anchor=%.0f dragging=%d decel=%d tracking=%d pan=%ld finger=%d suppressed=1",
                     offset, self.drawnAnchorOffset,
                     (int)scroll.isDragging, (int)scroll.isDecelerating,
                     (int)scroll.isTracking,
-                    (long)scroll.panGestureRecognizer.state];
+                    (long)scroll.panGestureRecognizer.state,
+                    (int)dragging];
                 [self drawnSetCollapsed:YES animated:YES
                                 trigger:@"scroll-down" offset:offset];
             }
             return;
         }
         // Finger off: momentum/inertia only. It never
-        // collapses; the anchor tracks it so a later fresh
-        // drag is measured from where the page settled.
+        // collapses; the anchor tracks it so a later catch
+        // or fresh drag is measured from where the page
+        // settled. A catch that ends without collapsing
+        // (finger lifted) hands back to momentum tracking.
+        if (self.drawnSuppressCatchActive) {
+            self.drawnSuppressCatchActive = NO;
+            [self diagLog:@"FG DRAWN suppress catch-end offY=%.0f anchor=%.0f dragging=%d decel=%d tracking=%d pan=%ld finger=%d",
+                offset, self.drawnAnchorOffset,
+                (int)scroll.isDragging, (int)scroll.isDecelerating,
+                (int)scroll.isTracking,
+                (long)scroll.panGestureRecognizer.state,
+                (int)dragging];
+        }
         if (!self.drawnSuppressHoldLogged &&
             offset - self.drawnSuppressArmOffset >
                 kDrawnCollapseDistance) {
@@ -9527,6 +9575,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnMorphLastTimestamp = 0;
     self.drawnModalSuspended = NO;
     self.drawnCollapseSuppressed = NO;
+    self.drawnSuppressCatchActive = NO;
     self.drawnScrollView = nil;
     self.drawnPendingScrollView = nil;
     self.drawnPendingScrollKnown = NO;
@@ -9563,6 +9612,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         if (self.drawnCollapseSuppressed) {
             self.drawnSuppressArmOffset = offset;
             self.drawnSuppressHoldLogged = NO;
+            self.drawnSuppressCatchActive = NO;
         }
     }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
