@@ -2163,6 +2163,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)traceShowNowPlayingTick;
 - (void)traceRunSymbolScanOnce;
 - (void)foregroundAutoTapCurrentTab;
+- (void)foregroundReassertScrollCollapse;
 - (void)collectTabButtonsInView:(UIView *)view into:(NSMutableArray<UIControl *> *)out remaining:(NSInteger *)remaining;
 - (BOOL)isPortraitInterface;
 - (void)diagLogBottomZoneDump;
@@ -2215,7 +2216,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.29";
+    self.title = @"CodaTweak v1.30";
     return self;
 }
 
@@ -2713,10 +2714,17 @@ static NSString *CodaShortClassName(Class cls) {
         // schedule per return. The tap itself is guarded inside
         // foregroundAutoTapCurrentTab (scroll-collapse + portrait
         // only; other styles never fire).
+        // v1.30: before the tap, re-assert the scroll-collapse
+        // minimize machinery (foregroundReassertScrollCollapse) —
+        // the toggle forces UIKit to re-attach .onScrollDown to
+        // the current tab's scroll view; the auto-tap alone cannot
+        // do that because it re-selects the same tab.
         __weak typeof(strongSelf) weakTap = strongSelf;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             __strong typeof(weakTap) strongTap = weakTap;
-            if (strongTap) [strongTap foregroundAutoTapCurrentTab];
+            if (!strongTap) return;
+            [strongTap foregroundReassertScrollCollapse];
+            [strongTap foregroundAutoTapCurrentTab];
         });
     }];
 }
@@ -2804,6 +2812,54 @@ static NSString *CodaShortClassName(Class cls) {
     } @catch (NSException *e) {
         [self diagLog:@"FG auto-tap failed sel=%ld %@", (long)sel, e.reason ?: @"?"];
     }
+}
+
+/// v1.30 (scroll-collapse foreground fix): after a background return,
+/// force UIKit to re-attach the .onScrollDown minimize machinery to
+/// the current tab's scroll view. The 1s heartbeat (maintainScrollCollapse)
+/// is read-then-set, so it does nothing when the getter already reads 2 —
+/// but after SwiftUI re-hosts the TabView on a foreground return the
+/// getter can read 2 while the internal scroll tracking is detached,
+/// so scrolling no longer collapses the bar until a tab switch
+/// re-attaches it (the user's manual fix is tapping another tab;
+/// the same-tab auto-tap above cannot re-attach it because it
+/// causes no selection change). Toggling Never -> OnScrollDown
+/// forces a detach + re-attach even when the value already reads 2.
+/// Scroll-collapse + portrait only; the two sets are 0.15s apart so
+/// they cannot coalesce into one layout pass. No setTabBarHidden is
+/// used — the bar is already visible, so the toggle itself shows
+/// nothing; the bar only hides on the next scroll down, which is
+/// the correct behaviour. Two switch-gated log lines mark the toggle;
+/// the 1s heartbeat already logs getter / offset / tab-bar frame
+/// for 10s after a return, so the test is fully visible in the log.
+- (void)foregroundReassertScrollCollapse {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self foregroundReassertScrollCollapse]; });
+        return;
+    }
+    if (!self.enabled) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface]) {
+        [self diagLog:@"FG SC toggle skipped landscape"];
+        return;
+    }
+    if (!self.tabBarController) {
+        [self diagLog:@"FG SC toggle no tabs"];
+        return;
+    }
+    NSInteger before = CodaGetTabBarMinimizeBehavior(self.tabBarController);
+    [self diagLog:@"FG SC toggle getter=%ld ->1", (long)before];
+    CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.enabled) return;
+        if (![[strongSelf readStyle] isEqualToString:kStyleScrollCollapse]) return;
+        if (![strongSelf isPortraitInterface]) return;
+        if (!strongSelf.tabBarController) return;
+        CodaSetTabBarMinimizeBehavior(strongSelf.tabBarController, 2); // OnScrollDown
+        [strongSelf diagLog:@"FG SC toggle ->2 getter=%ld", (long)CodaGetTabBarMinimizeBehavior(strongSelf.tabBarController)];
+    });
 }
 
 /// Recursive _UITabButton collector for foregroundAutoTapCurrentTab.
