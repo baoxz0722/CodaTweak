@@ -2125,6 +2125,10 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) BOOL drawnActive;
 @property (nonatomic, assign) BOOL drawnCollapsed;
 @property (nonatomic, assign) BOOL drawnAnimating;
+@property (nonatomic, assign) CGFloat drawnMorphProgress;
+@property (nonatomic, assign) CGFloat drawnMorphVelocity;
+@property (nonatomic, assign) CGFloat drawnMorphTarget;
+@property (nonatomic, assign) CFTimeInterval drawnMorphLastTimestamp;
 @property (nonatomic, assign) BOOL drawnModalSuspended;
 @property (nonatomic, assign) CGFloat drawnAnchorOffset;
 @property (nonatomic, assign) CGFloat drawnLastOffset;
@@ -2140,6 +2144,9 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, weak) UIButton *drawnPrevButton;
 @property (nonatomic, weak) UIButton *drawnExpandedPlayButton;
 @property (nonatomic, weak) UIButton *drawnNextButton;
+@property (nonatomic, weak) NSLayoutConstraint *drawnPrevWidthConstraint;
+@property (nonatomic, weak) NSLayoutConstraint *drawnNextWidthConstraint;
+@property (nonatomic, weak) NSLayoutConstraint *drawnNextTrailingConstraint;
 @property (nonatomic, strong) UIVisualEffectView *drawnTabGlass;
 @property (nonatomic, weak) UIView *drawnTabHighlight;
 @property (nonatomic, assign) UIUserInterfaceStyle drawnAppearanceStyle;
@@ -2165,6 +2172,10 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) BOOL drawnHiddenAccessoryInteraction;
 @property (nonatomic, assign) BOOL drawnAccessoryHiddenByUs;
 @property (nonatomic, weak) UIScrollView *drawnScrollView;
+@property (nonatomic, weak) UIScrollView *drawnPendingScrollView;
+@property (nonatomic, assign) BOOL drawnPendingScrollKnown;
+@property (nonatomic, assign) NSInteger drawnPendingScrollCount;
+@property (nonatomic, assign) CFAbsoluteTime drawnLastForegroundPreserveTime;
 @property (nonatomic, copy) NSString *drawnLastFailure;
 
 + (instancetype)sharedManager;
@@ -2790,9 +2801,10 @@ static NSString *CodaShortClassName(Class cls) {
         // only; other styles never fire).
         __weak typeof(strongSelf) weakTap = strongSelf;
         if ([[strongSelf readStyle] isEqualToString:kStyleScrollCollapse]) {
-            // v1.30 fully drawn: no simulated tap on return —
-            // state derives from the current offset. Run now and
-            // again after layout settles.
+            // v1.30 fully drawn: no simulated tap on return and
+            // no offset re-derivation — the collapsed/expanded
+            // state is sticky across background returns. Run now
+            // and again after layout settles (baseline reset).
             [strongSelf drawnForegroundReturn];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 __strong typeof(weakTap) strongTap = weakTap;
@@ -7570,17 +7582,24 @@ static void collectAccessibleElementsInView(UIView *view,
 /// State machine (user-corrected 2026-12-14):
 ///   - collapse when scrolling DOWN past ~24pt from the anchor;
 ///   - scrolling UP never expands;
-///   - expand ONLY when the offset returns to near the top
-///     (<= ~24pt) or the left collapsed capsule is tapped;
+///   - expand ONLY when the offset transitions from above the
+///     near-top threshold to near the top (<= ~24pt) by scrolling
+///     within the SAME scroll view, or the left collapsed capsule
+///     is tapped;
 ///   - once collapsed, stay collapsed through any up/down
-///     scrolling until top or capsule tap;
+///     scrolling, page pushes/pops, and background returns until
+///     that same-scroll top transition or capsule tap;
+///   - navigation (scroll-view identity change) and foreground
+///     return PRESERVE the state and re-anchor; a new page that
+///     starts at its top does not expand a collapsed bar;
 ///   - after a capsule-tap expand while scrolled down, a further
 ///     scroll down past the threshold collapses again, scroll up
 ///     leaves it expanded;
 ///   - tab switch shows expanded and re-anchors.
-/// Because state derives from the current offset, a
-/// background->foreground return needs no hold and no simulated
-/// tap: scrolled down comes back collapsed, near top expanded.
+/// Initial state derives from the offset only on fresh style
+/// entry. Collapse/expand is a spring-driven morph (progress
+/// 0=expanded, 1=collapsed) integrated on the display link, so
+/// reversing mid-animation keeps position and velocity.
 ///
 /// The anchor is the minimum offset seen since the last expand
 /// (so a scroll-up while expanded re-anchors, and the next
@@ -7622,8 +7641,12 @@ static void collectAccessibleElementsInView(UIView *view,
 /// item platter 378x62@21,829, collapsed capsule 48x48@21,836,
 /// collapsed pill 302x48@90,836 native; drawn pill uses a
 /// tighter 12pt capsule gap (user feedback 2026-12-14: the
-/// native 21pt separation looked too split / not harmonious),
-/// so on her phone it is 311x48@81,836, right margin kept.
+/// native 21pt separation looked too split / not harmonious)
+/// and SYMMETRIC outer margins aligned with the expanded bar
+/// (user correction 2026-12-14: capsule left margin must equal
+/// pill right margin, both 21pt on her phone), so the pill is
+/// 318x48@81,836 and its right edge aligns with the expanded
+/// player/tab bar right edge.
 - (void)drawnCacheGeometryWithTabs:(UITabBarController *)tabs
                             window:(UIWindow *)window {
     CGSize winSize = window.bounds.size;
@@ -7696,19 +7719,26 @@ static void collectAccessibleElementsInView(UIView *view,
     // Compact pill: right of the capsule, 12pt gap (tightened
     // from the measured native 21pt at the user's direction
     // 2026-12-14; Safari style's 13pt gaps are the approved
-    // reference), 28pt right margin (measured). The pill
-    // shifts left and widens; non-overlap guard unchanged:
-    // only ever shrink or shift the pill, never the capsule.
+    // reference). Outer margins SYMMETRIC and aligned with the
+    // expanded bar (user correction 2026-12-14): capsule left
+    // margin = pill right margin = margin (21pt on her phone,
+    // 16pt on narrow screens), pill right edge aligned with
+    // the expanded player/tab bar right edge. Pin the capsule
+    // x to the margin even when its frame was cached, so the
+    // symmetry holds in both cached and derived geometry.
+    // Non-overlap guard unchanged: only ever shrink or shift
+    // the pill, never the capsule.
+    capsuleFrame.origin.x = margin;
     CGFloat pillX = CGRectGetMaxX(capsuleFrame) + 12.0;
     CGRect pillFrame = CGRectMake(pillX, CGRectGetMinY(capsuleFrame),
-                                  W - pillX - 28.0, capsuleFrame.size.height);
+                                  W - pillX - margin, capsuleFrame.size.height);
     if (CGRectGetMinX(pillFrame) < CGRectGetMaxX(capsuleFrame) + 8.0) {
         CGFloat shift = (CGRectGetMaxX(capsuleFrame) + 8.0) - CGRectGetMinX(pillFrame);
         pillFrame.origin.x += shift;
         pillFrame.size.width -= shift;
     }
     if (pillFrame.size.width < 160.0) {
-        pillFrame.size.width = W - CGRectGetMinX(pillFrame) - 12.0;
+        pillFrame.size.width = W - CGRectGetMinX(pillFrame) - margin;
     }
 
     self.drawnTabFrame = tabFrame;
@@ -7774,15 +7804,20 @@ static void collectAccessibleElementsInView(UIView *view,
     [content addSubview:cover];
     *outCover = cover;
 
+    // Native font sizes measured from the user's comparison
+    // screenshots (2026-12-14, "字体大小完全按照图一原版"):
+    // title 17pt semibold, subtitle 13pt regular. Expanded
+    // player and collapsed pill share this builder, so both
+    // match; marquee behaviour unchanged.
     CodaMarqueeLabel *title = [[CodaMarqueeLabel alloc]
-        initWithFont:[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]
+        initWithFont:[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold]
            textColor:[UIColor labelColor]];
     title.translatesAutoresizingMaskIntoConstraints = NO;
     title.text = @"未在播放";
     *outTitle = title;
 
     CodaMarqueeLabel *subtitle = [[CodaMarqueeLabel alloc]
-        initWithFont:[UIFont systemFontOfSize:11 weight:UIFontWeightRegular]
+        initWithFont:[UIFont systemFontOfSize:13 weight:UIFontWeightRegular]
            textColor:[UIColor secondaryLabelColor]];
     subtitle.translatesAutoresizingMaskIntoConstraints = NO;
     subtitle.text = @"Coda";
@@ -7800,14 +7835,21 @@ static void collectAccessibleElementsInView(UIView *view,
         [subtitle.trailingAnchor constraintEqualToAnchor:texts.trailingAnchor],
         [subtitle.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:1],
         [subtitle.bottomAnchor constraintEqualToAnchor:texts.bottomAnchor],
-        [title.heightAnchor constraintEqualToConstant:19],
-        [subtitle.heightAnchor constraintEqualToConstant:14],
+        [title.heightAnchor constraintEqualToConstant:22],
+        [subtitle.heightAnchor constraintEqualToConstant:17],
     ]];
     [content addSubview:texts];
 
     UIButton *play = [UIButton buttonWithType:UIButtonTypeSystem];
     play.translatesAutoresizingMaskIntoConstraints = NO;
-    [play setImage:[UIImage systemImageNamed:@"play.fill"]
+    // Native-sized transport glyphs (comparison screenshots
+    // 2026-12-14): play/pause ~19pt, prev/next ~17pt. The 36pt
+    // button frames stay as tap targets; only glyphs shrink.
+    UIImageSymbolConfiguration *playConfig =
+        [UIImageSymbolConfiguration configurationWithPointSize:19.0
+                                                        weight:UIImageSymbolWeightSemibold];
+    [play setImage:[[UIImage systemImageNamed:@"play.fill"]
+                        imageByApplyingSymbolConfiguration:playConfig]
           forState:UIControlStateNormal];
     play.tintColor = [UIColor labelColor];
     [play addTarget:self action:@selector(drawnPlayPauseTapped:)
@@ -7822,7 +7864,12 @@ static void collectAccessibleElementsInView(UIView *view,
     if (withPrevNext) {
         prev = [UIButton buttonWithType:UIButtonTypeSystem];
         prev.translatesAutoresizingMaskIntoConstraints = NO;
-        [prev setImage:[UIImage systemImageNamed:@"backward.fill"]
+        prev.clipsToBounds = YES;
+        UIImageSymbolConfiguration *transportConfig =
+            [UIImageSymbolConfiguration configurationWithPointSize:17.0
+                                                            weight:UIImageSymbolWeightSemibold];
+        [prev setImage:[[UIImage systemImageNamed:@"backward.fill"]
+                            imageByApplyingSymbolConfiguration:transportConfig]
               forState:UIControlStateNormal];
         prev.tintColor = [UIColor labelColor];
         [prev addTarget:self action:@selector(drawnPrevTapped:)
@@ -7833,7 +7880,9 @@ static void collectAccessibleElementsInView(UIView *view,
 
         next = [UIButton buttonWithType:UIButtonTypeSystem];
         next.translatesAutoresizingMaskIntoConstraints = NO;
-        [next setImage:[UIImage systemImageNamed:@"forward.fill"]
+        next.clipsToBounds = YES;
+        [next setImage:[[UIImage systemImageNamed:@"forward.fill"]
+                            imageByApplyingSymbolConfiguration:transportConfig]
               forState:UIControlStateNormal];
         next.tintColor = [UIColor labelColor];
         [next addTarget:self action:@selector(drawnNextTapped:)
@@ -7857,16 +7906,33 @@ static void collectAccessibleElementsInView(UIView *view,
         [play.heightAnchor constraintEqualToConstant:36],
     ]];
     if (withPrevNext) {
+        // Native grouping (screenshots 2026-12-14): the whole
+        // prev/play/next group sits ~10pt further left than a
+        // flush-right layout (native right-edge inset), with
+        // tighter glyphs. The morph animates these three
+        // constraints: prev/next widths 36->0 and the trailing
+        // inset -10->0, so the play button lands exactly where
+        // the compact pill's play button sits.
+        NSLayoutConstraint *prevWidth =
+            [prev.widthAnchor constraintEqualToConstant:36];
+        NSLayoutConstraint *nextWidth =
+            [next.widthAnchor constraintEqualToConstant:36];
+        NSLayoutConstraint *nextTrailing =
+            [next.trailingAnchor constraintEqualToAnchor:content.trailingAnchor
+                                                constant:-10];
+        self.drawnPrevWidthConstraint = prevWidth;
+        self.drawnNextWidthConstraint = nextWidth;
+        self.drawnNextTrailingConstraint = nextTrailing;
         [constraints addObjectsFromArray:@[
             [texts.trailingAnchor constraintEqualToAnchor:prev.leadingAnchor constant:-4],
             [prev.trailingAnchor constraintEqualToAnchor:play.leadingAnchor constant:-2],
             [prev.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
-            [prev.widthAnchor constraintEqualToConstant:36],
+            prevWidth,
             [prev.heightAnchor constraintEqualToConstant:36],
             [play.trailingAnchor constraintEqualToAnchor:next.leadingAnchor constant:-2],
-            [next.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+            nextTrailing,
             [next.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
-            [next.widthAnchor constraintEqualToConstant:36],
+            nextWidth,
             [next.heightAnchor constraintEqualToConstant:36],
         ]];
     } else {
@@ -7999,7 +8065,9 @@ static void collectAccessibleElementsInView(UIView *view,
 
         UILabel *label = [[UILabel alloc] init];
         label.text = names[(NSUInteger)i];
-        label.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+        // Native tab label measured from screenshots:
+        // 12.5pt semibold (was 11pt medium, visibly small).
+        label.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
         label.textAlignment = NSTextAlignmentCenter;
         label.userInteractionEnabled = NO;
         [button addSubview:label];
@@ -8062,9 +8130,12 @@ static void collectAccessibleElementsInView(UIView *view,
         UIButton *button = self.drawnTabButtons[(NSUInteger)i];
         button.frame = CGRectMake(tabW * i, 0, tabW, tabH);
         UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
-        icon.frame = CGRectMake((tabW - 27.0) / 2.0, 8.0, 27.0, 27.0);
+        // Native tab images are ~27x27 to 33x28pt and render
+        // larger than our old 27pt frame (screenshots
+        // 2026-12-14); 32pt frame, same centre.
+        icon.frame = CGRectMake((tabW - 32.0) / 2.0, 5.5, 32.0, 32.0);
         UILabel *label = self.drawnTabLabels[(NSUInteger)i];
-        label.frame = CGRectMake(0, tabH - 20.0, tabW, 14.0);
+        label.frame = CGRectMake(0, tabH - 21.0, tabW, 16.0);
     }
     // Selected highlight: most of the slot width, most of the bar
     // height, inset a few pt from the bar edges (native look).
@@ -8077,7 +8148,7 @@ static void collectAccessibleElementsInView(UIView *view,
     CGFloat capW = self.drawnCapsuleFrame.size.width;
     CGFloat capH = self.drawnCapsuleFrame.size.height;
     self.drawnCapsuleIcon.frame =
-        CGRectMake((capW - 27.0) / 2.0, (capH - 27.0) / 2.0, 27.0, 27.0);
+        CGRectMake((capW - 32.0) / 2.0, (capH - 32.0) / 2.0, 32.0, 32.0);
 }
 
 /// Resolve the interface style the drawn bar should wear.
@@ -8185,11 +8256,12 @@ static void collectAccessibleElementsInView(UIView *view,
     NSInteger selected = tabs.selectedIndex;
     UIColor *accent = [UIColor colorWithRed:0.925 green:0.286
                                        blue:0.286 alpha:1.0];
-    // Unselected follows native: white over dark glass,
-    // grey over light glass.
-    UIColor *grey = (self.drawnAppearanceStyle ==
-                     UIUserInterfaceStyleDark) ?
-        [UIColor whiteColor] : [UIColor secondaryLabelColor];
+    // Unselected follows native: label colour — black/dark in
+    // light mode, white in dark mode (comparison screenshots
+    // 2026-12-14: secondary grey was visibly wrong). The drawn
+    // host's overrideUserInterfaceStyle makes labelColor
+    // resolve for the page appearance in both modes.
+    UIColor *grey = [UIColor labelColor];
     for (NSInteger i = 0; i < (NSInteger)self.drawnTabButtons.count; i++) {
         BOOL isSelected = (i == selected);
         UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
@@ -8205,7 +8277,8 @@ static void collectAccessibleElementsInView(UIView *view,
         // Move the button-shaped highlight to the selected slot.
         CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
         CGFloat tabH = self.drawnTabFrame.size.height;
-        if (tabW > 0 && tabH > 0 && self.drawnTabHighlight) {
+        if (tabW > 0 && tabH > 0 && self.drawnTabHighlight &&
+            !self.drawnAnimating && !self.drawnCollapsed) {
             CGRect target = CGRectMake(tabW * selected + 5.0, 4.0,
                                        tabW - 10.0, tabH - 8.0);
             if (!CGRectEqualToRect(self.drawnTabHighlight.frame,
@@ -8228,35 +8301,261 @@ static void collectAccessibleElementsInView(UIView *view,
     }
 }
 
-/// Show exactly one state, no animation (entry, foreground
-/// return, modal dismissal, geometry change).
+/// Morph helpers. Progress p: 0 = expanded, 1 = collapsed.
+/// The spring may overshoot slightly past either end; alphas
+/// and phase factors clamp, geometry keeps the overshoot so
+/// the settle feels like native Liquid Glass.
+static CGFloat CodaDrawnClamp01(CGFloat v) {
+    return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+}
+static CGFloat CodaDrawnSmoothStep(CGFloat edge0, CGFloat edge1, CGFloat v) {
+    CGFloat t = CodaDrawnClamp01((v - edge0) / (edge1 - edge0));
+    return t * t * (3.0 - 2.0 * t);
+}
+static CGFloat CodaDrawnLerp(CGFloat a, CGFloat b, CGFloat t) {
+    return a + (b - a) * t;
+}
+static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
+    return CGRectMake(CodaDrawnLerp(a.origin.x, b.origin.x, t),
+                      CodaDrawnLerp(a.origin.y, b.origin.y, t),
+                      MAX(1.0, CodaDrawnLerp(a.size.width, b.size.width, t)),
+                      MAX(1.0, CodaDrawnLerp(a.size.height, b.size.height, t)));
+}
+
+/// Apply one morph frame at progress p. This is the whole
+/// native-style transition in one place:
+///   - tab glass frame shrinks toward the capsule rect while
+///     its icons/labels converge on the capsule centre,
+///     unselected icons and all labels fade, and the selected
+///     highlight morphs into the capsule inset;
+///   - the expanded player frame sinks/narrows into the
+///     inline pill frame, prev/next fade+shrink early (their
+///     layout widths collapse so cover/title/play reflow
+///     continuously into the pill layout), then the compact
+///     pill crossfades in at the identical final frame;
+///   - capsule crossfades in over the shrunken tab glass at
+///     the identical final frame.
+/// Expand is the exact reverse. No crossfade-only swap, no
+/// jump cuts: every frame is a function of p alone, so
+/// reversing mid-animation is seamless.
+- (void)drawnApplyMorphProgress:(CGFloat)p {
+    if (!self.drawnHost) return;
+    CGFloat pc = CodaDrawnClamp01(p);
+
+    self.drawnExpandedPlayer.hidden = (pc >= 1.0);
+    self.drawnTabGlass.hidden = (pc >= 1.0);
+    self.drawnCapsule.hidden = (pc <= 0.0);
+    self.drawnPill.hidden = (pc <= 0.0);
+
+    // Frames + corner radii.
+    self.drawnExpandedPlayer.frame =
+        CodaDrawnLerpRect(self.drawnPlayerFrame, self.drawnPillFrame, p);
+    self.drawnTabGlass.frame =
+        CodaDrawnLerpRect(self.drawnTabFrame, self.drawnCapsuleFrame, p);
+    self.drawnCapsule.frame = self.drawnCapsuleFrame;
+    self.drawnPill.frame = self.drawnPillFrame;
+    self.drawnExpandedPlayer.layer.cornerRadius = 24.0;
+    self.drawnPill.layer.cornerRadius = 24.0;
+    self.drawnCapsule.layer.cornerRadius = 24.0;
+    self.drawnTabGlass.layer.cornerRadius =
+        CodaDrawnLerp(31.0, 24.0, pc);
+
+    // Glass crossfades only at the very end, where the morphing
+    // glass and its replacement share the identical frame.
+    self.drawnExpandedPlayer.alpha =
+        1.0 - CodaDrawnSmoothStep(0.86, 1.0, pc);
+    self.drawnPill.alpha = CodaDrawnSmoothStep(0.86, 1.0, pc);
+    self.drawnTabGlass.alpha =
+        1.0 - CodaDrawnSmoothStep(0.88, 1.0, pc);
+    self.drawnCapsule.alpha = CodaDrawnSmoothStep(0.88, 1.0, pc);
+
+    // Spring overshoot made visible on the settled side.
+    CGFloat over = MAX(0.0, p - 1.0);
+    CGFloat under = MAX(0.0, -p);
+    CGFloat capsuleScale = CodaDrawnLerp(0.94, 1.0,
+        CodaDrawnSmoothStep(0.88, 1.0, pc)) + over * 0.10;
+    self.drawnCapsule.transform =
+        CGAffineTransformMakeScale(capsuleScale, capsuleScale);
+    CGFloat pillScale = 1.0 + over * 0.04;
+    self.drawnPill.transform =
+        CGAffineTransformMakeScale(pillScale, pillScale);
+    CGFloat expandedScale = 1.0 + under * 0.03;
+    self.drawnExpandedPlayer.transform =
+        CGAffineTransformMakeScale(expandedScale, expandedScale);
+    self.drawnTabGlass.transform =
+        CGAffineTransformMakeScale(expandedScale, expandedScale);
+
+    // Interaction follows the visual state; the capsule is
+    // tappable from mid-collapse so the morph can reverse.
+    self.drawnExpandedPlayer.userInteractionEnabled = (pc < 0.86);
+    self.drawnPill.userInteractionEnabled = (pc >= 0.86);
+    self.drawnTabGlass.userInteractionEnabled = (pc < 0.5);
+    self.drawnCapsule.userInteractionEnabled = (pc >= 0.8);
+
+    // Prev/next: fade + shrink early in collapse (late on
+    // expand), layout widths collapse so title/play reflow
+    // into the compact pill layout without jumping.
+    CGFloat transportAlpha = 1.0 - CodaDrawnSmoothStep(0.0, 0.35, pc);
+    CGFloat transportScale = CodaDrawnLerp(1.0, 0.72,
+        CodaDrawnSmoothStep(0.0, 0.35, pc));
+    self.drawnPrevButton.alpha = transportAlpha;
+    self.drawnNextButton.alpha = transportAlpha;
+    self.drawnPrevButton.transform =
+        CGAffineTransformMakeScale(transportScale, transportScale);
+    self.drawnNextButton.transform =
+        CGAffineTransformMakeScale(transportScale, transportScale);
+    CGFloat widthFactor = 1.0 - CodaDrawnSmoothStep(0.08, 0.58, pc);
+    self.drawnPrevWidthConstraint.constant = 36.0 * widthFactor;
+    self.drawnNextWidthConstraint.constant = 36.0 * widthFactor;
+    self.drawnNextTrailingConstraint.constant =
+        -10.0 * (1.0 - CodaDrawnSmoothStep(0.08, 0.88, pc));
+    [self.drawnExpandedPlayer layoutIfNeeded];
+
+    // Tab internals: icons/labels converge on the capsule
+    // centre in SCREEN space as the glass shrinks (local
+    // coordinates would double-count the shrink); unselected
+    // icons fade, labels fade first; the highlight morphs
+    // into the capsule inset. Icon/label frames are relative
+    // to their button, highlight relative to the glass.
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    CGFloat tabH = self.drawnTabFrame.size.height;
+    CGRect glassBounds = self.drawnTabGlass.bounds;
+    CGFloat converge = CodaDrawnSmoothStep(0.04, 0.88, pc);
+    CGFloat labelAlpha = 1.0 - CodaDrawnSmoothStep(0.0, 0.42, pc);
+    CGFloat unselectedAlpha =
+        1.0 - CodaDrawnSmoothStep(0.12, 0.58, pc);
+    NSInteger selected = self.tabBarController ?
+        self.tabBarController.selectedIndex : 0;
+    if (selected < 0 || selected > 2) selected = 0;
+    CGFloat capsuleCenterX = CGRectGetMidX(self.drawnCapsuleFrame);
+    CGFloat capsuleCenterY = CGRectGetMidY(self.drawnCapsuleFrame);
+    for (NSInteger i = 0; i < (NSInteger)self.drawnTabButtons.count; i++) {
+        BOOL isSelected = (i == selected);
+        CGFloat slotCenterX = CGRectGetMinX(self.drawnTabFrame) +
+            tabW * ((CGFloat)i + 0.5);
+        CGFloat centerX = CodaDrawnLerp(slotCenterX,
+            capsuleCenterX, converge) -
+            CGRectGetMinX(self.drawnTabGlass.frame);
+        UIButton *button = self.drawnTabButtons[(NSUInteger)i];
+        CGFloat buttonW = CodaDrawnLerp(tabW,
+            self.drawnCapsuleFrame.size.width, converge);
+        button.frame = CGRectMake(centerX - buttonW / 2.0, 0,
+                                  buttonW, glassBounds.size.height);
+        UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
+        CGFloat iconCenterY = CodaDrawnLerp(
+            CGRectGetMinY(self.drawnTabFrame) + 21.5,
+            capsuleCenterY, converge) -
+            CGRectGetMinY(self.drawnTabGlass.frame);
+        icon.frame = CGRectMake(buttonW / 2.0 - 16.0,
+                                iconCenterY - 16.0, 32.0, 32.0);
+        icon.alpha = isSelected ? 1.0 : unselectedAlpha;
+        CGFloat iconScale = isSelected ? 1.0 :
+            CodaDrawnLerp(1.0, 0.72, converge);
+        icon.transform = CGAffineTransformMakeScale(iconScale, iconScale);
+        UILabel *label = self.drawnTabLabels[(NSUInteger)i];
+        CGFloat labelCenterY = CodaDrawnLerp(
+            CGRectGetMinY(self.drawnTabFrame) + tabH - 13.0,
+            capsuleCenterY + 18.0, converge) -
+            CGRectGetMinY(self.drawnTabGlass.frame);
+        label.frame = CGRectMake(buttonW / 2.0 - tabW / 2.0,
+                                 labelCenterY - 8.0, tabW, 16.0);
+        label.alpha = labelAlpha;
+    }
+    CGFloat highlightCenterX = CodaDrawnLerp(
+        CGRectGetMinX(self.drawnTabFrame) + tabW * (selected + 0.5),
+        capsuleCenterX, converge) -
+        CGRectGetMinX(self.drawnTabGlass.frame);
+    CGFloat highlightCenterY = CodaDrawnLerp(
+        CGRectGetMidY(self.drawnTabFrame), capsuleCenterY, converge) -
+        CGRectGetMinY(self.drawnTabGlass.frame);
+    CGFloat highlightW = CodaDrawnLerp(tabW - 10.0,
+        self.drawnCapsuleFrame.size.width - 8.0, converge);
+    CGFloat highlightH = CodaDrawnLerp(tabH - 8.0,
+        self.drawnCapsuleFrame.size.height - 8.0, converge);
+    self.drawnTabHighlight.frame = CGRectMake(
+        highlightCenterX - highlightW / 2.0,
+        highlightCenterY - highlightH / 2.0, highlightW, highlightH);
+    self.drawnTabHighlight.layer.cornerRadius =
+        CodaDrawnLerp(26.0, 20.0, converge);
+    self.drawnTabHighlight.alpha =
+        1.0 - CodaDrawnSmoothStep(0.88, 1.0, pc);
+
+    CGFloat capW = self.drawnCapsuleFrame.size.width;
+    CGFloat capH = self.drawnCapsuleFrame.size.height;
+    self.drawnCapsuleButton.frame = self.drawnCapsule.bounds;
+    self.drawnCapsuleIcon.frame =
+        CGRectMake((capW - 32.0) / 2.0, (capH - 32.0) / 2.0, 32.0, 32.0);
+    self.drawnCapsuleIcon.alpha = CodaDrawnSmoothStep(0.88, 1.0, pc);
+}
+
+/// Advance the morph spring one display-link frame. Semi-
+/// implicit integration with substeps; position and velocity
+/// persist across direction flips, so interrupting the morph
+/// (capsule tap mid-collapse, scroll-down mid-expand) reverses
+/// from the current presentation state with no jump.
+- (void)drawnUpdateMorphWithTimestamp:(CFTimeInterval)timestamp {
+    if (!self.drawnAnimating || !self.drawnHost) return;
+    if (self.drawnMorphLastTimestamp <= 0) {
+        self.drawnMorphLastTimestamp = timestamp;
+        [self drawnApplyMorphProgress:self.drawnMorphProgress];
+        return;
+    }
+    CGFloat dt = (CGFloat)(timestamp - self.drawnMorphLastTimestamp);
+    self.drawnMorphLastTimestamp = timestamp;
+    if (dt <= 0) return;
+    if (dt > 1.0 / 30.0) dt = 1.0 / 30.0;
+    // Response ~0.41s, damping ratio ~0.84: fluid settle in
+    // ~0.45-0.5s with a hint of overshoot, like native.
+    const CGFloat omega = 15.5;
+    const CGFloat stiffness = omega * omega;
+    const CGFloat damping = 2.0 * 0.84 * omega;
+    CGFloat x = self.drawnMorphProgress;
+    CGFloat v = self.drawnMorphVelocity;
+    CGFloat target = self.drawnMorphTarget;
+    NSInteger steps = MAX(1, (NSInteger)ceil(dt / (1.0 / 240.0)));
+    CGFloat h = dt / (CGFloat)steps;
+    for (NSInteger i = 0; i < steps; i++) {
+        CGFloat accel = stiffness * (target - x) - damping * v;
+        v += accel * h;
+        x += v * h;
+    }
+    self.drawnMorphProgress = x;
+    self.drawnMorphVelocity = v;
+    if (fabs(x - target) < 0.002 && fabs(v) < 0.05) {
+        [self drawnApplyCollapsedInstantly:(target > 0.5)];
+        return;
+    }
+    [self drawnApplyMorphProgress:x];
+}
+
+/// Show exactly one state, no animation (fresh entry, geometry
+/// change, morph settle). Resets every morph-owned value.
 - (void)drawnApplyCollapsedInstantly:(BOOL)collapsed {
     self.drawnCollapsed = collapsed;
     self.drawnAnimating = NO;
+    self.drawnMorphProgress = collapsed ? 1.0 : 0.0;
+    self.drawnMorphVelocity = 0.0;
+    self.drawnMorphTarget = self.drawnMorphProgress;
+    self.drawnMorphLastTimestamp = 0;
     [self drawnLayoutElements];
+    [self drawnApplyMorphProgress:self.drawnMorphProgress];
     self.drawnExpandedPlayer.hidden = collapsed;
     self.drawnTabGlass.hidden = collapsed;
     self.drawnCapsule.hidden = !collapsed;
     self.drawnPill.hidden = !collapsed;
-    self.drawnExpandedPlayer.alpha = 1.0;
-    self.drawnTabGlass.alpha = 1.0;
-    self.drawnCapsule.alpha = 1.0;
-    self.drawnPill.alpha = 1.0;
-    self.drawnExpandedPlayer.transform = CGAffineTransformIdentity;
-    self.drawnTabGlass.transform = CGAffineTransformIdentity;
-    self.drawnCapsule.transform = CGAffineTransformIdentity;
-    self.drawnPill.transform = CGAffineTransformIdentity;
 }
 
-/// Animated collapse/expand (~0.3s): the compact pill morphs
-/// between the expanded player frame and its inline frame while
-/// the tab glass / capsule crossfade. No jump cuts.
+/// Animated collapse/expand: retarget the morph spring. The
+/// state flag flips immediately (actions/logic see the target
+/// state); visuals follow progress on the display link.
 - (void)drawnSetCollapsed:(BOOL)collapsed
                  animated:(BOOL)animated
                   trigger:(NSString *)trigger
                    offset:(CGFloat)offset {
     if (!self.drawnHost) return;
-    if (self.drawnCollapsed == collapsed && !self.drawnAnimating) return;
+    CGFloat target = collapsed ? 1.0 : 0.0;
+    if (self.drawnCollapsed == collapsed &&
+        (!self.drawnAnimating || self.drawnMorphTarget == target)) return;
     [self diagLog:@"FG DRAWN %@ trigger=%@ offY=%.0f anchor=%.0f sel=%ld",
         collapsed ? @"collapse" : @"expand", trigger, offset,
         self.drawnAnchorOffset,
@@ -8266,93 +8565,97 @@ static void collectAccessibleElementsInView(UIView *view,
         return;
     }
     self.drawnCollapsed = collapsed;
+    self.drawnMorphTarget = target;
+    self.drawnMorphLastTimestamp = 0;
     self.drawnAnimating = YES;
-    // Start frames: pill begins where the expanded player is when
-    // collapsing, and where it sits when expanding.
+    // All four glasses participate in the morph.
     self.drawnExpandedPlayer.hidden = NO;
     self.drawnTabGlass.hidden = NO;
     self.drawnCapsule.hidden = NO;
     self.drawnPill.hidden = NO;
-    if (collapsed) {
-        self.drawnPill.frame = self.drawnPlayerFrame;
-        self.drawnPill.alpha = 0.0;
-        self.drawnCapsule.alpha = 0.0;
-        self.drawnCapsule.transform = CGAffineTransformMakeScale(0.8, 0.8);
-        self.drawnExpandedPlayer.alpha = 1.0;
-        self.drawnTabGlass.alpha = 1.0;
-        self.drawnTabGlass.transform = CGAffineTransformIdentity;
-    } else {
-        self.drawnPill.frame = self.drawnPillFrame;
-        self.drawnPill.alpha = 1.0;
-        self.drawnCapsule.alpha = 1.0;
-        self.drawnCapsule.transform = CGAffineTransformIdentity;
-        self.drawnExpandedPlayer.alpha = 0.0;
-        self.drawnTabGlass.alpha = 0.0;
-        self.drawnTabGlass.transform = CGAffineTransformMakeTranslation(0, 10.0);
+    [self drawnApplyMorphProgress:self.drawnMorphProgress];
+    [self drawnStartDisplayLink];
+}
+
+/// Resolve the current page's main scroll view and track its
+/// IDENTITY. The finder runs every tick (it returns the first
+/// vertical scroller, before descending into cells, so it is
+/// cheap); identity is what separates "user scrolled to the
+/// top of this page" (expand) from "a new page started at its
+/// top" (preserve). A candidate identity must be stable for
+/// two consecutive frames before it commits, so a push/pop
+/// transition frame cannot flip the state; while a change is
+/// pending the caller pauses the state machine (preserve).
+/// forceCommit commits immediately (fresh entry, tab switch,
+/// capsule tap, foreground baseline).
+/// Returns NO when there is no scroll view. outChanged reports
+/// a committed identity change (navigation); outStable NO
+/// means a change is pending and state must be preserved.
+- (BOOL)drawnResolveScrollView:(UIScrollView **)outScroll
+                        offset:(CGFloat *)outOffset
+                   forceCommit:(BOOL)forceCommit
+                       changed:(BOOL *)outChanged
+                        stable:(BOOL *)outStable {
+    if (outChanged) *outChanged = NO;
+    if (outStable) *outStable = YES;
+    UIScrollView *candidate = [self mainScrollViewForSelectedTab];
+    UIScrollView *committed = self.drawnScrollView;
+    if (candidate == committed) {
+        self.drawnPendingScrollView = nil;
+        self.drawnPendingScrollKnown = NO;
+        self.drawnPendingScrollCount = 0;
+        if (outScroll) *outScroll = candidate;
+        if (outOffset) *outOffset = candidate ? candidate.contentOffset.y : 0;
+        return candidate != nil;
     }
-    __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.3 delay:0
-                        options:UIViewAnimationOptionCurveEaseInOut |
-                                UIViewAnimationOptionBeginFromCurrentState
-                     animations:^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        if (collapsed) {
-            strongSelf.drawnPill.frame = strongSelf.drawnPillFrame;
-            strongSelf.drawnPill.alpha = 1.0;
-            strongSelf.drawnCapsule.alpha = 1.0;
-            strongSelf.drawnCapsule.transform = CGAffineTransformIdentity;
-            strongSelf.drawnExpandedPlayer.alpha = 0.0;
-            strongSelf.drawnTabGlass.alpha = 0.0;
-            strongSelf.drawnTabGlass.transform =
-                CGAffineTransformMakeTranslation(0, 10.0);
+    BOOL committedGone = !committed || !committed.window;
+    if (!forceCommit && !committedGone) {
+        if (self.drawnPendingScrollKnown &&
+            self.drawnPendingScrollView == candidate) {
+            self.drawnPendingScrollCount++;
         } else {
-            strongSelf.drawnPill.frame = strongSelf.drawnPlayerFrame;
-            strongSelf.drawnPill.alpha = 0.0;
-            strongSelf.drawnCapsule.alpha = 0.0;
-            strongSelf.drawnCapsule.transform =
-                CGAffineTransformMakeScale(0.8, 0.8);
-            strongSelf.drawnExpandedPlayer.alpha = 1.0;
-            strongSelf.drawnTabGlass.alpha = 1.0;
-            strongSelf.drawnTabGlass.transform = CGAffineTransformIdentity;
+            self.drawnPendingScrollView = candidate;
+            self.drawnPendingScrollKnown = YES;
+            self.drawnPendingScrollCount = 1;
         }
-    } completion:^(BOOL finished) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        // A newer transition may have superseded this one; only
-        // the transition that still matches the state finalises.
-        if (strongSelf.drawnCollapsed != collapsed) return;
-        [strongSelf drawnApplyCollapsedInstantly:collapsed];
-    }];
-}
-
-/// Current tab scroll offset, re-resolving the scroll view when
-/// the cached one is gone, detached, or the tab changed. Returns
-/// NO when no scroll view can be found (state then stays put).
-- (BOOL)drawnCurrentOffset:(CGFloat *)outOffset {
-    UITabBarController *tabs = self.tabBarController;
-    if (!tabs) return NO;
-    UIScrollView *scroll = self.drawnScrollView;
-    if (!scroll || !scroll.window ||
-        tabs.selectedIndex != self.drawnLastSelected) {
-        scroll = [self mainScrollViewForSelectedTab];
-        self.drawnScrollView = scroll;
+        if (self.drawnPendingScrollCount < 2) {
+            if (outStable) *outStable = NO;
+            if (outScroll) *outScroll = candidate;
+            if (outOffset) *outOffset = candidate ? candidate.contentOffset.y : 0;
+            return candidate != nil;
+        }
     }
-    if (!scroll) return NO;
-    if (outOffset) *outOffset = scroll.contentOffset.y;
-    return YES;
+    self.drawnScrollView = candidate;
+    self.drawnPendingScrollView = nil;
+    self.drawnPendingScrollKnown = NO;
+    self.drawnPendingScrollCount = 0;
+    if (outChanged) *outChanged = (committed != nil);
+    if (outScroll) *outScroll = candidate;
+    if (outOffset) *outOffset = candidate ? candidate.contentOffset.y : 0;
+    return candidate != nil;
 }
 
-/// Derive the state from the current offset with no animation
-/// (style entry, foreground return): near top expanded, scrolled
-/// down collapsed. This is what makes a background return land
-/// in the right state with no hold.
+/// Current offset with identity committed immediately. Used
+/// by actions and fresh entry, never by the per-frame state
+/// machine (which needs pending-identity preservation).
+- (BOOL)drawnCurrentOffset:(CGFloat *)outOffset {
+    return [self drawnResolveScrollView:NULL
+                                 offset:outOffset
+                            forceCommit:YES
+                                changed:NULL
+                                 stable:NULL];
+}
+
+/// Derive the state from the current offset with no animation.
+/// FRESH STYLE ENTRY ONLY: navigation and foreground return
+/// preserve the state instead (user correction 2026-12-14).
 - (void)drawnDeriveStateFromOffsetWithTrigger:(NSString *)trigger {
     CGFloat offset = 0;
     if (![self drawnCurrentOffset:&offset]) {
         [self drawnLogFailure:@"derive-no-scroll"];
         [self drawnApplyCollapsedInstantly:NO];
         self.drawnAnchorOffset = 0;
+        self.drawnLastOffset = 0;
         return;
     }
     self.drawnLastFailure = nil;
@@ -8365,16 +8668,21 @@ static void collectAccessibleElementsInView(UIView *view,
     [self drawnApplyCollapsedInstantly:collapsed];
 }
 
-/// Per-frame tick: native-hide drift check (cheap), modal
-/// suspension, tab-change detection, and the scroll state
-/// machine. Scrolling up NEVER expands (user correction).
+/// Per-frame tick: morph spring, native-hide drift check,
+/// modal suspension, tab-change detection, and the sticky
+/// scroll state machine. Scrolling up NEVER expands; expand
+/// only on a same-scroll-view transition into the top zone
+/// or capsule tap; navigation preserves (user corrections).
 - (void)drawnDisplayLinkTick:(CADisplayLink *)link {
-    (void)link;
     if (!self.drawnActive || !self.enabled) return;
     UITabBarController *tabs = self.tabBarController;
     if (!tabs || !tabs.view.window) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse] ||
         ![self isPortraitInterface]) return;
+
+    // Morph first, even under a modal, so a transition always
+    // settles; the state machine below pauses under modals.
+    [self drawnUpdateMorphWithTimestamp:link.timestamp];
 
     // Native chrome drift: if SwiftUI re-rendered the tab bar or
     // accessory back in, re-hide within this frame. The full
@@ -8408,33 +8716,58 @@ static void collectAccessibleElementsInView(UIView *view,
     // switch; re-resolve every frame (change-only inside).
     [self drawnUpdateAppearance];
 
-    CGFloat offset = 0;
-    if (![self drawnCurrentOffset:&offset]) return;
     NSInteger selected = tabs.selectedIndex;
+    BOOL tabChanged = (selected != self.drawnLastSelected);
+    UIScrollView *scroll = nil;
+    CGFloat offset = 0;
+    BOOL identityChanged = NO;
+    BOOL identityStable = YES;
+    BOOL hasScroll = [self drawnResolveScrollView:&scroll
+                                           offset:&offset
+                                      forceCommit:tabChanged
+                                          changed:&identityChanged
+                                           stable:&identityStable];
 
     // Tab switch (not via our buttons, which handle it inline):
     // show expanded and re-anchor on the new tab.
-    if (selected != self.drawnLastSelected) {
+    if (tabChanged) {
         self.drawnLastSelected = selected;
-        self.drawnScrollView = nil;
-        CGFloat newOffset = offset;
-        [self drawnCurrentOffset:&newOffset];
-        self.drawnAnchorOffset = newOffset;
-        self.drawnLastOffset = newOffset;
+        self.drawnAnchorOffset = offset;
+        self.drawnLastOffset = offset;
         self.drawnSuppressCollapseUntil =
             CFAbsoluteTimeGetCurrent() + 0.6;
         [self drawnRefreshTabSelection];
         [self drawnSetCollapsed:NO animated:YES
-                        trigger:@"tab-switch" offset:newOffset];
+                        trigger:@"tab-switch" offset:offset];
         return;
     }
 
+    // Navigation: a different page's scroll view committed.
+    // PRESERVE the state exactly as it is — a collapsed bar
+    // stays collapsed on the new page even though it starts at
+    // its top; only scrolling that page down and back to its
+    // top (same-scroll transition) or the capsule expands.
+    if (identityChanged) {
+        self.drawnAnchorOffset = offset;
+        self.drawnLastOffset = offset;
+        [self diagLog:@"FG DRAWN preserve navigation collapsed=%d sel=%ld scroll=%p offY=%.0f",
+            (int)self.drawnCollapsed, (long)selected, scroll, offset];
+        return;
+    }
+    if (!identityStable || !hasScroll) return;
+
+    CGFloat previousOffset = self.drawnLastOffset;
     self.drawnLastOffset = offset;
 
     if (self.drawnCollapsed) {
-        // Stay collapsed through any scrolling. Expand ONLY at
-        // the top (capsule tap is the other path, handled inline).
-        if (offset <= kDrawnTopOffset) {
+        // Stay collapsed through any scrolling. Expand ONLY on
+        // a same-scroll transition from above the near-top
+        // threshold into the top zone (capsule tap is the other
+        // path, handled inline). Merely BEING at the top — a
+        // freshly pushed page, a foreground return — never
+        // expands.
+        if (previousOffset > kDrawnTopOffset &&
+            offset <= kDrawnTopOffset) {
             self.drawnAnchorOffset = offset;
             [self drawnSetCollapsed:NO animated:YES
                             trigger:@"top" offset:offset];
@@ -8611,8 +8944,17 @@ static void collectAccessibleElementsInView(UIView *view,
         [window addSubview:self.drawnHost];
     }
     self.drawnActive = YES;
-    self.drawnLastSelected = tabs.selectedIndex;
-    self.drawnScrollView = nil;
+    if (!wasActive) {
+        // Fresh entry: identity and state derive from the
+        // current page below. Re-asserts (heartbeat, page
+        // appearance, geometry) must not clear the committed
+        // scroll identity or the sticky state.
+        self.drawnLastSelected = tabs.selectedIndex;
+        self.drawnScrollView = nil;
+        self.drawnPendingScrollView = nil;
+        self.drawnPendingScrollKnown = NO;
+        self.drawnPendingScrollCount = 0;
+    }
     [self drawnLayoutElements];
     [self drawnUpdateAppearance];
     [self drawnRefreshTabSelection];
@@ -8629,7 +8971,16 @@ static void collectAccessibleElementsInView(UIView *view,
             (long)CodaGetTabBarMinimizeBehavior(tabs)];
         [self drawnDeriveStateFromOffsetWithTrigger:@"enter"];
     } else if (sizeChanged) {
-        [self drawnDeriveStateFromOffsetWithTrigger:@"geometry"];
+        // Geometry change while active: preserve the sticky
+        // state, re-lay out (or re-apply the morph frame) at
+        // the new geometry. Never re-derive from offset.
+        [self diagLog:@"FG DRAWN preserve geometry collapsed=%d",
+            (int)self.drawnCollapsed];
+        if (self.drawnAnimating) {
+            [self drawnApplyMorphProgress:self.drawnMorphProgress];
+        } else {
+            [self drawnApplyCollapsedInstantly:self.drawnCollapsed];
+        }
     }
 }
 
@@ -8687,8 +9038,13 @@ static void collectAccessibleElementsInView(UIView *view,
     [self drawnStopDisplayLink];
     [self.drawnHost removeFromSuperview];
     self.drawnAnimating = NO;
+    self.drawnMorphVelocity = 0.0;
+    self.drawnMorphLastTimestamp = 0;
     self.drawnModalSuspended = NO;
     self.drawnScrollView = nil;
+    self.drawnPendingScrollView = nil;
+    self.drawnPendingScrollKnown = NO;
+    self.drawnPendingScrollCount = 0;
     [self drawnRestoreAccessory];
     if (!self.barHost) [self stopNowPlayingTimer];
     // Native tab bar + sweep-hidden views back, exactly as
@@ -8700,15 +9056,34 @@ static void collectAccessibleElementsInView(UIView *view,
     }
 }
 
-/// Foreground return: re-derive from the current offset (no
-/// animation, no simulated tap). Called immediately and again
-/// after 0.4s in case layout had not settled on the first call.
+/// Foreground return: PRESERVE the collapsed/expanded state
+/// exactly (user correction 2026-12-14 — no offset
+/// re-derivation, no simulated tap). Only the offset baseline
+/// resets to wherever the page now sits, so a top-zone offset
+/// after the return cannot masquerade as a same-scroll
+/// scroll-to-top transition. Called immediately and again
+/// after 0.4s in case layout had not settled; the preserve
+/// log fires once per return.
 - (void)drawnForegroundReturn {
     if (!self.drawnActive) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse] ||
         ![self isPortraitInterface]) return;
     [self maintainDrawnBar];
-    [self drawnDeriveStateFromOffsetWithTrigger:@"foreground"];
+    CGFloat offset = self.drawnLastOffset;
+    BOOL hasScroll = [self drawnCurrentOffset:&offset];
+    if (hasScroll) {
+        self.drawnAnchorOffset = offset;
+        self.drawnLastOffset = offset;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - self.drawnLastForegroundPreserveTime > 1.0) {
+        self.drawnLastForegroundPreserveTime = now;
+        [self diagLog:@"FG DRAWN preserve foreground collapsed=%d sel=%ld offY=%.0f",
+            (int)self.drawnCollapsed,
+            (long)self.tabBarController.selectedIndex, offset];
+    }
+    [self drawnRefreshTabSelection];
+    [self refreshDrawnNowPlaying];
 }
 
 #pragma mark - Drawn bar actions
@@ -8792,7 +9167,11 @@ static void collectAccessibleElementsInView(UIView *view,
 
 - (void)drawnSetPlayButtonsPlaying:(BOOL)playing {
     NSString *symbol = playing ? @"pause.fill" : @"play.fill";
-    UIImage *image = [UIImage systemImageNamed:symbol];
+    UIImageSymbolConfiguration *config =
+        [UIImageSymbolConfiguration configurationWithPointSize:19.0
+                                                        weight:UIImageSymbolWeightSemibold];
+    UIImage *image = [[UIImage systemImageNamed:symbol]
+        imageByApplyingSymbolConfiguration:config];
     [self.drawnExpandedPlayButton setImage:image
                                   forState:UIControlStateNormal];
     [self.drawnPillPlayButton setImage:image
@@ -8851,6 +9230,7 @@ static void collectAccessibleElementsInView(UIView *view,
     CGFloat offset = self.drawnLastOffset;
     [self drawnCurrentOffset:&offset];
     self.drawnAnchorOffset = offset;
+    self.drawnLastOffset = offset;
     [self diagLog:@"FG DRAWN capsule-tap offY=%.0f sel=%ld", offset,
         (long)self.tabBarController.selectedIndex];
     [self drawnSetCollapsed:NO animated:YES trigger:@"capsule" offset:offset];
