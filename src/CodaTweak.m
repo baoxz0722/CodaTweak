@@ -8149,6 +8149,13 @@ static void collectAccessibleElementsInView(UIView *view,
     CGFloat capH = self.drawnCapsuleFrame.size.height;
     self.drawnCapsuleIcon.frame =
         CGRectMake((capW - 32.0) / 2.0, (capH - 32.0) / 2.0, 32.0, 32.0);
+    // Restore the settled morph endpoint: layout above writes
+    // expanded frames for every element, and a stale expanded
+    // tab-glass frame surviving while collapsed is exactly the
+    // first-frame jump the user filmed on expand. After this,
+    // hidden elements sit at their morph rects, ready to
+    // animate from the correct start frame.
+    [self drawnApplyMorphProgress:self.drawnMorphProgress];
 }
 
 /// Resolve the interface style the drawn bar should wear.
@@ -8302,9 +8309,12 @@ static void collectAccessibleElementsInView(UIView *view,
 }
 
 /// Morph helpers. Progress p: 0 = expanded, 1 = collapsed.
-/// The spring may overshoot slightly past either end; alphas
-/// and phase factors clamp, geometry keeps the overshoot so
-/// the settle feels like native Liquid Glass.
+/// The spring may overshoot slightly past either end in
+/// VELOCITY terms, but geometry NEVER extrapolates past the
+/// start/end rects (user video 2026-12-14: on expand the tab
+/// bar first appeared higher, then dropped into place).
+/// Every frame interpolates strictly between the capsule rect
+/// and the final expanded rect, both directions.
 static CGFloat CodaDrawnClamp01(CGFloat v) {
     return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
 }
@@ -8347,11 +8357,14 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnCapsule.hidden = (pc <= 0.0);
     self.drawnPill.hidden = (pc <= 0.0);
 
-    // Frames + corner radii.
+    // Frames + corner radii. Clamped progress only: the tab
+    // glass morphs directly capsule rect <-> final expanded
+    // rect with no overshoot above/below either end, so there
+    // is no higher-then-drop on expand and no jump on collapse.
     self.drawnExpandedPlayer.frame =
-        CodaDrawnLerpRect(self.drawnPlayerFrame, self.drawnPillFrame, p);
+        CodaDrawnLerpRect(self.drawnPlayerFrame, self.drawnPillFrame, pc);
     self.drawnTabGlass.frame =
-        CodaDrawnLerpRect(self.drawnTabFrame, self.drawnCapsuleFrame, p);
+        CodaDrawnLerpRect(self.drawnTabFrame, self.drawnCapsuleFrame, pc);
     self.drawnCapsule.frame = self.drawnCapsuleFrame;
     self.drawnPill.frame = self.drawnPillFrame;
     self.drawnExpandedPlayer.layer.cornerRadius = 24.0;
@@ -8369,21 +8382,14 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         1.0 - CodaDrawnSmoothStep(0.88, 1.0, pc);
     self.drawnCapsule.alpha = CodaDrawnSmoothStep(0.88, 1.0, pc);
 
-    // Spring overshoot made visible on the settled side.
-    CGFloat over = MAX(0.0, p - 1.0);
-    CGFloat under = MAX(0.0, -p);
-    CGFloat capsuleScale = CodaDrawnLerp(0.94, 1.0,
-        CodaDrawnSmoothStep(0.88, 1.0, pc)) + over * 0.10;
-    self.drawnCapsule.transform =
-        CGAffineTransformMakeScale(capsuleScale, capsuleScale);
-    CGFloat pillScale = 1.0 + over * 0.04;
-    self.drawnPill.transform =
-        CGAffineTransformMakeScale(pillScale, pillScale);
-    CGFloat expandedScale = 1.0 + under * 0.03;
-    self.drawnExpandedPlayer.transform =
-        CGAffineTransformMakeScale(expandedScale, expandedScale);
-    self.drawnTabGlass.transform =
-        CGAffineTransformMakeScale(expandedScale, expandedScale);
+    // No scale transforms on the glasses: a transform settle
+    // reads as the bar dropping into place (user video
+    // 2026-12-14). Position comes from the clamped frame lerp
+    // alone; crossfades happen at identical frames.
+    self.drawnCapsule.transform = CGAffineTransformIdentity;
+    self.drawnPill.transform = CGAffineTransformIdentity;
+    self.drawnExpandedPlayer.transform = CGAffineTransformIdentity;
+    self.drawnTabGlass.transform = CGAffineTransformIdentity;
 
     // Interaction follows the visual state; the capsule is
     // tappable from mid-collapse so the morph can reverse.
@@ -8504,11 +8510,12 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnMorphLastTimestamp = timestamp;
     if (dt <= 0) return;
     if (dt > 1.0 / 30.0) dt = 1.0 / 30.0;
-    // Response ~0.41s, damping ratio ~0.84: fluid settle in
-    // ~0.45-0.5s with a hint of overshoot, like native.
+    // Response ~0.41s, damping ratio ~0.92: fluid settle in
+    // ~0.45-0.5s, near-critically damped so the bar lands
+    // directly on its final rect with no drop/settle bounce.
     const CGFloat omega = 15.5;
     const CGFloat stiffness = omega * omega;
-    const CGFloat damping = 2.0 * 0.84 * omega;
+    const CGFloat damping = 2.0 * 0.92 * omega;
     CGFloat x = self.drawnMorphProgress;
     CGFloat v = self.drawnMorphVelocity;
     CGFloat target = self.drawnMorphTarget;
@@ -8564,11 +8571,33 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         [self drawnApplyCollapsedInstantly:collapsed];
         return;
     }
+    // Geometry must be final BEFORE the first animation frame:
+    // if the window size changed since the cache, re-cache now
+    // so the morph interpolates between the correct start/end
+    // rects for this window, never a stale frame.
+    UIWindow *window = [self hostWindow];
+    if (window && self.tabBarController &&
+        !CGSizeEqualToSize(self.drawnGeometryWindowSize,
+                           window.bounds.size)) {
+        [self drawnCacheGeometryWithTabs:self.tabBarController
+                                  window:window];
+    }
+    if (!self.drawnAnimating) {
+        // Starting from rest: progress is exactly the opposite
+        // endpoint (capsule rect when expanding, expanded rect
+        // when collapsing), never a stale mid value.
+        self.drawnMorphProgress = collapsed ? 0.0 : 1.0;
+        self.drawnMorphVelocity = 0.0;
+    }
     self.drawnCollapsed = collapsed;
     self.drawnMorphTarget = target;
     self.drawnMorphLastTimestamp = 0;
     self.drawnAnimating = YES;
-    // All four glasses participate in the morph.
+    // Pose the exact first frame while the incoming glasses
+    // are still hidden, then unhide: the first rendered frame
+    // is the capsule rect (expand) / expanded rect (collapse),
+    // with no initial jump upward or downward.
+    [self drawnApplyMorphProgress:self.drawnMorphProgress];
     self.drawnExpandedPlayer.hidden = NO;
     self.drawnTabGlass.hidden = NO;
     self.drawnCapsule.hidden = NO;
