@@ -2446,60 +2446,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     cell.preservesSuperviewLayoutMargins = NO;
 }
 
-/// Grey semibold section header aligned with card content,
-/// matching Coda's native settings headers.
-- (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
-    NSString *title = [self tableView:tableView titleForHeaderInSection:section];
-    if (!title) return nil;
-    UIView *header = [[UIView alloc] init];
-    UILabel *label = [[UILabel alloc] init];
-    label.text = title;
-    label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    label.textColor = [UIColor secondaryLabelColor];
-    label.translatesAutoresizingMaskIntoConstraints = NO;
-    [header addSubview:label];
-    [NSLayoutConstraint activateConstraints:@[
-        [label.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:40],
-        [label.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-40],
-        [label.bottomAnchor constraintEqualToAnchor:header.bottomAnchor constant:-8],
-    ]];
-    return header;
-}
-
-- (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
-    return [self tableView:tableView titleForHeaderInSection:section] ? 36 : 12;
-}
-
-/// Grey explanatory footer below the card, aligned with card
-/// content, matching Coda's native settings footers.
-- (UIView *)tableView:(UITableView *)tableView viewForFooterInSection:(NSInteger)section {
-    NSString *title = [self tableView:tableView titleForFooterInSection:section];
-    if (!title) return nil;
-    UIView *footer = [[UIView alloc] init];
-    UILabel *label = [[UILabel alloc] init];
-    label.text = title;
-    label.numberOfLines = 0;
-    label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
-    label.textColor = [UIColor secondaryLabelColor];
-    label.translatesAutoresizingMaskIntoConstraints = NO;
-    [footer addSubview:label];
-    [NSLayoutConstraint activateConstraints:@[
-        [label.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:40],
-        [label.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-40],
-        [label.topAnchor constraintEqualToAnchor:footer.topAnchor constant:10],
-        [label.bottomAnchor constraintEqualToAnchor:footer.bottomAnchor constant:-4],
-    ]];
-    return footer;
-}
-
-- (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
-    return [self tableView:tableView titleForFooterInSection:section]
-        ? UITableViewAutomaticDimension : 12;
-}
-
-- (CGFloat)tableView:(UITableView *)tableView estimatedHeightForFooterInSection:(NSInteger)section {
-    return [self tableView:tableView titleForFooterInSection:section] ? 72 : 12;
-}
+// Section headers/footers intentionally use the system
+// default views (titleForHeader/FooterInSection only),
+// exactly as before the rounded-corner change, so their
+// font sizes/weights are unchanged. A custom 13pt
+// header/footer shrank them (user correction 2026-12-14:
+// only the corner radius may change).
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
