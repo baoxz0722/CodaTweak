@@ -1091,6 +1091,18 @@ static const CGFloat kMarqueeSpeed = 30.0;       // pt per second
 // never expands (user correction 2026-12-14).
 static const CGFloat kDrawnCollapseDistance = 24.0;
 static const CGFloat kDrawnTopOffset = 24.0;
+// Native expanded tab-item metrics measured pixel-by-pixel
+// from the user's 1260px-wide (3x, 420pt) comparison
+// screenshots 2026-12-14: icon image centres sit 24pt below
+// the 62pt glass top (glyph centres 23.8pt), label glyphs
+// span y 40.7..49.7pt (centre 45pt), and the three item
+// centres are 120pt apart (screen x 90/210/330), not the
+// 126pt thirds of the 378pt glass. Icon images render at
+// their intrinsic size (house 33x28, safari/library 27x27),
+// never forced into a square frame.
+static const CGFloat kDrawnTabIconCenterY = 24.0;
+static const CGFloat kDrawnTabLabelCenterY = 45.0;
+static const CGFloat kDrawnTabLabelHeight = 12.0;
 
 #pragma mark - Liquid glass (iOS 26 UIGlassEffect, runtime lookup)
 
@@ -2133,15 +2145,15 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) CGFloat drawnAnchorOffset;
 @property (nonatomic, assign) CGFloat drawnLastOffset;
 @property (nonatomic, assign) NSInteger drawnLastSelected;
-@property (nonatomic, assign) CFAbsoluteTime drawnSuppressCollapseUntil;
-// Capsule-tap / tab-switch expand suppression (user requirement
-// 2026-12-14): the scroll already in motion when the user
-// expands must not re-collapse the bar. While suppressed,
-// scroll-down never collapses and the anchor tracks the
-// offset; only a FRESH drag (finger drags anew) clears it.
-// Momentum (isDragging NO, isDecelerating YES) never clears.
+// Capsule-tap / tab-switch expand suppression (user
+// requirements 2026-12-14): momentum/inertia already in
+// motion when the user expands must not re-collapse the
+// bar, but a finger actively sliding/dragging may collapse
+// it directly, even in the same continuous drag. While
+// suppressed and not dragging, the anchor tracks the
+// momentum offset; while dragging, collapse is measured
+// from the anchor exactly like the normal rule.
 @property (nonatomic, assign) BOOL drawnCollapseSuppressed;
-@property (nonatomic, assign) BOOL drawnSuppressSawDragEnd;
 @property (nonatomic, assign) CGFloat drawnSuppressArmOffset;
 @property (nonatomic, assign) BOOL drawnSuppressHoldLogged;
 @property (nonatomic, strong) CADisplayLink *drawnDisplayLink;
@@ -2155,6 +2167,7 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, weak) UIButton *drawnExpandedPlayButton;
 @property (nonatomic, weak) UIButton *drawnNextButton;
 @property (nonatomic, weak) NSLayoutConstraint *drawnPrevWidthConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *drawnTextsTrailingConstraint;
 @property (nonatomic, weak) NSLayoutConstraint *drawnNextWidthConstraint;
 @property (nonatomic, weak) NSLayoutConstraint *drawnNextTrailingConstraint;
 @property (nonatomic, strong) UIVisualEffectView *drawnTabGlass;
@@ -7602,13 +7615,13 @@ static void collectAccessibleElementsInView(UIView *view,
 ///   - navigation (scroll-view identity change) and foreground
 ///     return PRESERVE the state and re-anchor; a new page that
 ///     starts at its top does not expand a collapsed bar;
-///   - after a capsule-tap expand, the scroll already in
-///     motion (momentum) must NOT re-collapse the bar; only a
-///     FRESH drag (finger drags anew) re-enables scroll-down
-///     collapse, measured from the anchor at drag-begin;
-///     scroll up leaves it expanded;
+///   - after a capsule-tap expand, momentum already in
+///     motion must NOT re-collapse the bar, but a finger
+///     actively sliding may collapse it directly, even in
+///     the same continuous drag; scroll up leaves it
+///     expanded;
 ///   - tab switch shows expanded and re-anchors (same
-///     fresh-drag suppression applies).
+///     momentum-only suppression applies).
 /// Initial state derives from the offset only on fresh style
 /// entry. Collapse/expand is a spring-driven morph (progress
 /// 0=expanded, 1=collapsed) integrated on the display link, so
@@ -7933,11 +7946,15 @@ static void collectAccessibleElementsInView(UIView *view,
         NSLayoutConstraint *nextTrailing =
             [next.trailingAnchor constraintEqualToAnchor:content.trailingAnchor
                                                 constant:-10];
+        NSLayoutConstraint *textsTrailing =
+            [texts.trailingAnchor constraintEqualToAnchor:prev.leadingAnchor
+                                                constant:-4];
         self.drawnPrevWidthConstraint = prevWidth;
         self.drawnNextWidthConstraint = nextWidth;
         self.drawnNextTrailingConstraint = nextTrailing;
+        self.drawnTextsTrailingConstraint = textsTrailing;
         [constraints addObjectsFromArray:@[
-            [texts.trailingAnchor constraintEqualToAnchor:prev.leadingAnchor constant:-4],
+            textsTrailing,
             [prev.trailingAnchor constraintEqualToAnchor:play.leadingAnchor constant:-2],
             [prev.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
             prevWidth,
@@ -7994,7 +8011,7 @@ static void collectAccessibleElementsInView(UIView *view,
         ? fallbacks[(NSUInteger)index] : @"circle";
     UIImage *fallback = [UIImage systemImageNamed:name];
     UIImageSymbolConfiguration *config =
-        [UIImageSymbolConfiguration configurationWithPointSize:20.0
+        [UIImageSymbolConfiguration configurationWithPointSize:23.0
                                                         weight:UIImageSymbolWeightSemibold];
     if (outSource) *outSource = name;
     return [[fallback imageByApplyingSymbolConfiguration:config]
@@ -8049,7 +8066,7 @@ static void collectAccessibleElementsInView(UIView *view,
     // drawnLayoutElements / drawnRefreshTabSelection.
     UIView *highlight = [[UIView alloc] init];
     highlight.userInteractionEnabled = NO;
-    highlight.layer.cornerRadius = 26.0;
+    highlight.layer.cornerRadius = 27.0;
     highlight.layer.masksToBounds = YES;
     highlight.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.10];
     [tabGlass.contentView addSubview:highlight];
@@ -8078,9 +8095,12 @@ static void collectAccessibleElementsInView(UIView *view,
 
         UILabel *label = [[UILabel alloc] init];
         label.text = names[(NSUInteger)i];
-        // Native tab label measured from screenshots:
-        // 12.5pt semibold (was 11pt medium, visibly small).
-        label.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+        // Native tab label measured from the 3x comparison
+        // screenshots: two-character glyphs span 18.7x9pt
+        // (ours at 12.5pt spanned 23.7x11.3pt) = 10pt
+        // semibold, matching Coda's own TabBarItemLabel
+        // titleSize 10 / semibold.
+        label.font = [UIFont systemFontOfSize:10.0 weight:UIFontWeightSemibold];
         label.textAlignment = NSTextAlignmentCenter;
         label.userInteractionEnabled = NO;
         [button addSubview:label];
@@ -8139,29 +8159,55 @@ static void collectAccessibleElementsInView(UIView *view,
 
     CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
     CGFloat tabH = self.drawnTabFrame.size.height;
+    // Native item centres are 120pt apart on the 378pt glass
+    // (screen x 90/210/330), i.e. each outer centre sits 6pt
+    // inboard of its third; buttons are 130pt wide (tabW+4)
+    // and overlap slightly, exactly like the native
+    // _UITabButton frames. Icons render at intrinsic image
+    // size (house 33x28, safari/library 27x27) — forcing a
+    // 32x32 frame inflated safari/library glyphs by ~19%.
+    CGFloat buttonW = tabW + 4.0;
     for (NSInteger i = 0; i < (NSInteger)self.drawnTabButtons.count; i++) {
+        CGFloat centerX = tabW * ((CGFloat)i + 0.5) -
+            ((CGFloat)i - 1.0) * 6.0;
         UIButton *button = self.drawnTabButtons[(NSUInteger)i];
-        button.frame = CGRectMake(tabW * i, 0, tabW, tabH);
+        button.frame = CGRectMake(centerX - buttonW / 2.0, 0,
+                                  buttonW, tabH);
         UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
-        // Native tab images are ~27x27 to 33x28pt and render
-        // larger than our old 27pt frame (screenshots
-        // 2026-12-14); 32pt frame, same centre.
-        icon.frame = CGRectMake((tabW - 32.0) / 2.0, 5.5, 32.0, 32.0);
+        CGSize iconSize = icon.image ? icon.image.size : CGSizeZero;
+        if (iconSize.width <= 0 || iconSize.height <= 0)
+            iconSize = CGSizeMake(27.0, 27.0);
+        icon.frame = CGRectMake(buttonW / 2.0 - iconSize.width / 2.0,
+                                kDrawnTabIconCenterY - iconSize.height / 2.0,
+                                iconSize.width, iconSize.height);
         UILabel *label = self.drawnTabLabels[(NSUInteger)i];
-        label.frame = CGRectMake(0, tabH - 21.0, tabW, 16.0);
+        label.frame = CGRectMake(0,
+            kDrawnTabLabelCenterY - kDrawnTabLabelHeight / 2.0,
+            buttonW, kDrawnTabLabelHeight);
     }
-    // Selected highlight: most of the slot width, most of the bar
-    // height, inset a few pt from the bar edges (native look).
+    // Selected highlight measured native: 124x54pt
+    // (tabW-2 x tabH-8), centred on the selected item centre,
+    // radius 27 — not the old 116pt slot-minus-10 width.
     NSInteger sel = self.tabBarController ?
         self.tabBarController.selectedIndex : 0;
     if (sel < 0 || sel > 2) sel = 0;
+    CGFloat selCenterX = tabW * ((CGFloat)sel + 0.5) -
+        ((CGFloat)sel - 1.0) * 6.0;
     self.drawnTabHighlight.frame =
-        CGRectMake(tabW * sel + 5.0, 4.0, tabW - 10.0, tabH - 8.0);
+        CGRectMake(selCenterX - (tabW - 2.0) / 2.0, 4.0,
+                   tabW - 2.0, tabH - 8.0);
+    self.drawnTabHighlight.layer.cornerRadius = 27.0;
     self.drawnCapsuleButton.frame = self.drawnCapsule.bounds;
     CGFloat capW = self.drawnCapsuleFrame.size.width;
     CGFloat capH = self.drawnCapsuleFrame.size.height;
+    CGSize capsuleIconSize = self.drawnCapsuleIcon.image ?
+        self.drawnCapsuleIcon.image.size : CGSizeZero;
+    if (capsuleIconSize.width <= 0 || capsuleIconSize.height <= 0)
+        capsuleIconSize = CGSizeMake(27.0, 27.0);
     self.drawnCapsuleIcon.frame =
-        CGRectMake((capW - 32.0) / 2.0, (capH - 32.0) / 2.0, 32.0, 32.0);
+        CGRectMake((capW - capsuleIconSize.width) / 2.0,
+                   (capH - capsuleIconSize.height) / 2.0,
+                   capsuleIconSize.width, capsuleIconSize.height);
     // Restore the settled morph endpoint: layout above writes
     // expanded frames for every element, and a stale expanded
     // tab-glass frame surviving while collapsed is exactly the
@@ -8287,20 +8333,50 @@ static void collectAccessibleElementsInView(UIView *view,
         UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
         UIImage *tabIcon = [self drawnTabIconAtIndex:i source:NULL];
         if (tabIcon) icon.image = tabIcon;
+        // Keep the frame at the (possibly newly arrived)
+        // image's intrinsic size, centred on the native
+        // item centre, without disturbing the highlight slide.
+        if (!self.drawnAnimating && icon.image &&
+            self.drawnTabFrame.size.width > 0) {
+            CGFloat buttonW = self.drawnTabFrame.size.width / 3.0 + 4.0;
+            CGSize iconSize = icon.image.size;
+            if (iconSize.width > 0 && iconSize.height > 0) {
+                icon.frame = CGRectMake(
+                    buttonW / 2.0 - iconSize.width / 2.0,
+                    kDrawnTabIconCenterY - iconSize.height / 2.0,
+                    iconSize.width, iconSize.height);
+            }
+        }
         icon.tintColor = isSelected ? accent : grey;
         self.drawnTabLabels[(NSUInteger)i].textColor = isSelected ? accent : grey;
     }
     if (selected >= 0 && selected < 3) {
         UIImage *icon = [self drawnTabIconAtIndex:selected source:NULL];
         if (icon) self.drawnCapsuleIcon.image = icon;
+        if (!self.drawnAnimating && self.drawnCapsuleIcon.image &&
+            self.drawnCapsuleFrame.size.width > 0) {
+            CGSize capsuleIconSize = self.drawnCapsuleIcon.image.size;
+            if (capsuleIconSize.width > 0 &&
+                capsuleIconSize.height > 0) {
+                self.drawnCapsuleIcon.frame = CGRectMake(
+                    (self.drawnCapsuleFrame.size.width -
+                        capsuleIconSize.width) / 2.0,
+                    (self.drawnCapsuleFrame.size.height -
+                        capsuleIconSize.height) / 2.0,
+                    capsuleIconSize.width, capsuleIconSize.height);
+            }
+        }
         self.drawnCapsuleIcon.tintColor = accent;
         // Move the button-shaped highlight to the selected slot.
         CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
         CGFloat tabH = self.drawnTabFrame.size.height;
         if (tabW > 0 && tabH > 0 && self.drawnTabHighlight &&
             !self.drawnAnimating && !self.drawnCollapsed) {
-            CGRect target = CGRectMake(tabW * selected + 5.0, 4.0,
-                                       tabW - 10.0, tabH - 8.0);
+            CGFloat selCenterX = tabW * ((CGFloat)selected + 0.5) -
+                ((CGFloat)selected - 1.0) * 6.0;
+            CGRect target = CGRectMake(
+                selCenterX - (tabW - 2.0) / 2.0, 4.0,
+                tabW - 2.0, tabH - 8.0);
             if (!CGRectEqualToRect(self.drawnTabHighlight.frame,
                                    target)) {
                 if (self.drawnHost.window &&
@@ -8354,10 +8430,15 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 ///   - the expanded player frame sinks/narrows into the
 ///     inline pill frame, prev/next fade+shrink early (their
 ///     layout widths collapse so cover/title/play reflow
-///     continuously into the pill layout), then the compact
-///     pill crossfades in at the identical final frame;
-///   - capsule crossfades in over the shrunken tab glass at
-///     the identical final frame.
+///     continuously into the exact pill layout);
+///   - exactly ONE glass per element is visible at every
+///     progress point: the morphing expanded player / tab
+///     glass stay fully opaque until progress reaches 1,
+///     where the pill / capsule (identical frame, identical
+///     icon) swap in with no crossfade. The old end crossfade
+///     showed both glasses at once at different frames —
+///     the double-border / double-icon ghost the user filmed
+///     on collapse (2026-12-14).
 /// Expand is the exact reverse. No crossfade-only swap, no
 /// jump cuts: every frame is a function of p alone, so
 /// reversing mid-animation is seamless.
@@ -8365,10 +8446,15 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     if (!self.drawnHost) return;
     CGFloat pc = CodaDrawnClamp01(p);
 
+    // Single-surface rule (ghost fix): replacement glasses
+    // exist only at the settled collapsed endpoint. During
+    // the morph the expanded player and tab glass are the
+    // only visible surfaces, so no second border or second
+    // selected icon can ever show through.
     self.drawnExpandedPlayer.hidden = (pc >= 1.0);
     self.drawnTabGlass.hidden = (pc >= 1.0);
-    self.drawnCapsule.hidden = (pc <= 0.0);
-    self.drawnPill.hidden = (pc <= 0.0);
+    self.drawnCapsule.hidden = (pc < 1.0);
+    self.drawnPill.hidden = (pc < 1.0);
 
     // Frames + corner radii. Clamped progress only: the tab
     // glass morphs directly capsule rect <-> final expanded
@@ -8386,14 +8472,13 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnTabGlass.layer.cornerRadius =
         CodaDrawnLerp(31.0, 24.0, pc);
 
-    // Glass crossfades only at the very end, where the morphing
-    // glass and its replacement share the identical frame.
-    self.drawnExpandedPlayer.alpha =
-        1.0 - CodaDrawnSmoothStep(0.86, 1.0, pc);
-    self.drawnPill.alpha = CodaDrawnSmoothStep(0.86, 1.0, pc);
-    self.drawnTabGlass.alpha =
-        1.0 - CodaDrawnSmoothStep(0.88, 1.0, pc);
-    self.drawnCapsule.alpha = CodaDrawnSmoothStep(0.88, 1.0, pc);
+    // No glass crossfade at all: alphas stay 1 and the
+    // endpoint swap happens at identical frames, so total
+    // opacity is constant and no ghost edge appears.
+    self.drawnExpandedPlayer.alpha = 1.0;
+    self.drawnPill.alpha = 1.0;
+    self.drawnTabGlass.alpha = 1.0;
+    self.drawnCapsule.alpha = 1.0;
 
     // No scale transforms on the glasses: a transform settle
     // reads as the bar dropping into place (user video
@@ -8404,12 +8489,11 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnExpandedPlayer.transform = CGAffineTransformIdentity;
     self.drawnTabGlass.transform = CGAffineTransformIdentity;
 
-    // Interaction follows the visual state; the capsule is
-    // tappable from mid-collapse so the morph can reverse.
+    // Interaction follows the single visible surface.
     self.drawnExpandedPlayer.userInteractionEnabled = (pc < 0.86);
-    self.drawnPill.userInteractionEnabled = (pc >= 0.86);
+    self.drawnPill.userInteractionEnabled = (pc >= 1.0);
     self.drawnTabGlass.userInteractionEnabled = (pc < 0.5);
-    self.drawnCapsule.userInteractionEnabled = (pc >= 0.8);
+    self.drawnCapsule.userInteractionEnabled = (pc >= 1.0);
 
     // Prev/next: fade + shrink early in collapse (late on
     // expand), layout widths collapse so title/play reflow
@@ -8426,23 +8510,36 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     CGFloat widthFactor = 1.0 - CodaDrawnSmoothStep(0.08, 0.58, pc);
     self.drawnPrevWidthConstraint.constant = 36.0 * widthFactor;
     self.drawnNextWidthConstraint.constant = 36.0 * widthFactor;
+    // Land EXACTLY on the pill layout at pc=1 (play right
+    // edge flush, texts 8pt from play) so the endpoint swap
+    // has no 2pt jump: next trailing -10 -> +2 compensates
+    // the two 2pt transport spacings at zero width, and the
+    // texts trailing -4 -> -6 completes the 8pt gap.
+    CGFloat transportLayout = CodaDrawnSmoothStep(0.08, 0.88, pc);
     self.drawnNextTrailingConstraint.constant =
-        -10.0 * (1.0 - CodaDrawnSmoothStep(0.08, 0.88, pc));
+        CodaDrawnLerp(-10.0, 2.0, transportLayout);
+    self.drawnTextsTrailingConstraint.constant =
+        CodaDrawnLerp(-4.0, -6.0, transportLayout);
     [self.drawnExpandedPlayer layoutIfNeeded];
 
-    // Tab internals: icons/labels converge on the capsule
-    // centre in SCREEN space as the glass shrinks (local
-    // coordinates would double-count the shrink); unselected
-    // icons fade, labels fade first; the highlight morphs
-    // into the capsule inset. Icon/label frames are relative
-    // to their button, highlight relative to the glass.
+    // Tab internals converge on the capsule centre in SCREEN
+    // space, driven by the SAME progress as the glass/player
+    // frame lerp (converge == pc): the selected icon, the
+    // highlight, the tab glass edge, and the pill all land
+    // together at pc=1. The old converge curve finished at
+    // pc=0.88 while the glass kept shrinking to pc=1, so the
+    // left button looked slow and its edge ghosted against
+    // the capsule (user video 2026-12-14). Labels, unselected
+    // icons, and the highlight finish fading well before the
+    // endpoint, leaving only the selected icon in the single
+    // morphing glass — no duplicate icon, no double border.
     CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
     CGFloat tabH = self.drawnTabFrame.size.height;
     CGRect glassBounds = self.drawnTabGlass.bounds;
-    CGFloat converge = CodaDrawnSmoothStep(0.04, 0.88, pc);
-    CGFloat labelAlpha = 1.0 - CodaDrawnSmoothStep(0.0, 0.42, pc);
+    CGFloat converge = pc;
+    CGFloat labelAlpha = 1.0 - CodaDrawnSmoothStep(0.0, 0.35, pc);
     CGFloat unselectedAlpha =
-        1.0 - CodaDrawnSmoothStep(0.12, 0.58, pc);
+        1.0 - CodaDrawnSmoothStep(0.05, 0.45, pc);
     NSInteger selected = self.tabBarController ?
         self.tabBarController.selectedIndex : 0;
     if (selected < 0 || selected > 2) selected = 0;
@@ -8451,43 +8548,49 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     for (NSInteger i = 0; i < (NSInteger)self.drawnTabButtons.count; i++) {
         BOOL isSelected = (i == selected);
         CGFloat slotCenterX = CGRectGetMinX(self.drawnTabFrame) +
-            tabW * ((CGFloat)i + 0.5);
+            tabW * ((CGFloat)i + 0.5) - ((CGFloat)i - 1.0) * 6.0;
         CGFloat centerX = CodaDrawnLerp(slotCenterX,
             capsuleCenterX, converge) -
             CGRectGetMinX(self.drawnTabGlass.frame);
         UIButton *button = self.drawnTabButtons[(NSUInteger)i];
-        CGFloat buttonW = CodaDrawnLerp(tabW,
+        CGFloat buttonW = CodaDrawnLerp(tabW + 4.0,
             self.drawnCapsuleFrame.size.width, converge);
         button.frame = CGRectMake(centerX - buttonW / 2.0, 0,
                                   buttonW, glassBounds.size.height);
         UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
+        CGSize iconSize = icon.image ? icon.image.size : CGSizeZero;
+        if (iconSize.width <= 0 || iconSize.height <= 0)
+            iconSize = CGSizeMake(27.0, 27.0);
         CGFloat iconCenterY = CodaDrawnLerp(
-            CGRectGetMinY(self.drawnTabFrame) + 21.5,
+            CGRectGetMinY(self.drawnTabFrame) + kDrawnTabIconCenterY,
             capsuleCenterY, converge) -
             CGRectGetMinY(self.drawnTabGlass.frame);
-        icon.frame = CGRectMake(buttonW / 2.0 - 16.0,
-                                iconCenterY - 16.0, 32.0, 32.0);
+        icon.frame = CGRectMake(buttonW / 2.0 - iconSize.width / 2.0,
+                                iconCenterY - iconSize.height / 2.0,
+                                iconSize.width, iconSize.height);
         icon.alpha = isSelected ? 1.0 : unselectedAlpha;
         CGFloat iconScale = isSelected ? 1.0 :
             CodaDrawnLerp(1.0, 0.72, converge);
         icon.transform = CGAffineTransformMakeScale(iconScale, iconScale);
         UILabel *label = self.drawnTabLabels[(NSUInteger)i];
         CGFloat labelCenterY = CodaDrawnLerp(
-            CGRectGetMinY(self.drawnTabFrame) + tabH - 13.0,
+            CGRectGetMinY(self.drawnTabFrame) + kDrawnTabLabelCenterY,
             capsuleCenterY + 18.0, converge) -
             CGRectGetMinY(self.drawnTabGlass.frame);
-        label.frame = CGRectMake(buttonW / 2.0 - tabW / 2.0,
-                                 labelCenterY - 8.0, tabW, 16.0);
+        label.frame = CGRectMake(0,
+            labelCenterY - kDrawnTabLabelHeight / 2.0,
+            buttonW, kDrawnTabLabelHeight);
         label.alpha = labelAlpha;
     }
     CGFloat highlightCenterX = CodaDrawnLerp(
-        CGRectGetMinX(self.drawnTabFrame) + tabW * (selected + 0.5),
+        CGRectGetMinX(self.drawnTabFrame) +
+            tabW * (selected + 0.5) - ((CGFloat)selected - 1.0) * 6.0,
         capsuleCenterX, converge) -
         CGRectGetMinX(self.drawnTabGlass.frame);
     CGFloat highlightCenterY = CodaDrawnLerp(
         CGRectGetMidY(self.drawnTabFrame), capsuleCenterY, converge) -
         CGRectGetMinY(self.drawnTabGlass.frame);
-    CGFloat highlightW = CodaDrawnLerp(tabW - 10.0,
+    CGFloat highlightW = CodaDrawnLerp(tabW - 2.0,
         self.drawnCapsuleFrame.size.width - 8.0, converge);
     CGFloat highlightH = CodaDrawnLerp(tabH - 8.0,
         self.drawnCapsuleFrame.size.height - 8.0, converge);
@@ -8495,16 +8598,22 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         highlightCenterX - highlightW / 2.0,
         highlightCenterY - highlightH / 2.0, highlightW, highlightH);
     self.drawnTabHighlight.layer.cornerRadius =
-        CodaDrawnLerp(26.0, 20.0, converge);
+        CodaDrawnLerp(27.0, 20.0, converge);
     self.drawnTabHighlight.alpha =
-        1.0 - CodaDrawnSmoothStep(0.88, 1.0, pc);
+        1.0 - CodaDrawnSmoothStep(0.50, 0.72, pc);
 
     CGFloat capW = self.drawnCapsuleFrame.size.width;
     CGFloat capH = self.drawnCapsuleFrame.size.height;
     self.drawnCapsuleButton.frame = self.drawnCapsule.bounds;
+    CGSize capsuleIconSize = self.drawnCapsuleIcon.image ?
+        self.drawnCapsuleIcon.image.size : CGSizeZero;
+    if (capsuleIconSize.width <= 0 || capsuleIconSize.height <= 0)
+        capsuleIconSize = CGSizeMake(27.0, 27.0);
     self.drawnCapsuleIcon.frame =
-        CGRectMake((capW - 32.0) / 2.0, (capH - 32.0) / 2.0, 32.0, 32.0);
-    self.drawnCapsuleIcon.alpha = CodaDrawnSmoothStep(0.88, 1.0, pc);
+        CGRectMake((capW - capsuleIconSize.width) / 2.0,
+                   (capH - capsuleIconSize.height) / 2.0,
+                   capsuleIconSize.width, capsuleIconSize.height);
+    self.drawnCapsuleIcon.alpha = 1.0;
 }
 
 /// Advance the morph spring one display-link frame. Semi-
@@ -8606,15 +8715,11 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnMorphTarget = target;
     self.drawnMorphLastTimestamp = 0;
     self.drawnAnimating = YES;
-    // Pose the exact first frame while the incoming glasses
-    // are still hidden, then unhide: the first rendered frame
-    // is the capsule rect (expand) / expanded rect (collapse),
-    // with no initial jump upward or downward.
-    [self drawnApplyMorphProgress:self.drawnMorphProgress];
-    self.drawnExpandedPlayer.hidden = NO;
-    self.drawnTabGlass.hidden = NO;
-    self.drawnCapsule.hidden = NO;
-    self.drawnPill.hidden = NO;
+    // Pose the exact first frame: applyMorphProgress owns
+    // hidden/alpha under the single-surface rule, so the
+    // first rendered frame is the capsule rect (expand) /
+    // expanded rect (collapse) with exactly one glass per
+    // element — no initial jump, no ghost duplicate.
     [self drawnApplyMorphProgress:self.drawnMorphProgress];
     [self drawnStartDisplayLink];
 }
@@ -8711,23 +8816,19 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     [self drawnApplyCollapsedInstantly:collapsed];
 }
 
-/// Arm fresh-drag collapse suppression after a capsule-tap or
-/// tab-switch expand (user requirement 2026-12-14): while the
-/// page is still momentum-scrolling, tapping the capsule
-/// expands the bar but the ongoing scroll immediately
-/// collapsed it again. While suppressed, scroll-down never
-/// collapses and the anchor tracks the offset (no jump on
-/// clear); only a FRESH drag — a drag-begin after any drag
-/// already in progress at arm time has ended — clears it.
-/// Momentum (isDragging NO, isDecelerating YES) never clears.
+/// Arm momentum-only collapse suppression after a capsule-tap
+/// or tab-switch expand (user requirements 2026-12-14):
+/// inertia already in motion at expand time must not
+/// re-collapse the bar, but a finger actively sliding may
+/// collapse it directly — even the same continuous drag
+/// during which another finger tapped the capsule. While
+/// suppressed and NOT dragging, the anchor tracks the
+/// momentum offset; while dragging, collapse is measured
+/// from the anchor exactly like the normal rule.
 - (void)drawnArmCollapseSuppressionWithTrigger:(NSString *)trigger
                                         scroll:(UIScrollView *)scroll
                                         offset:(CGFloat)offset {
     self.drawnCollapseSuppressed = YES;
-    // Multi-touch: if another finger is still dragging the
-    // page at tap time, that drag must end first; only the
-    // NEXT drag-begin is fresh.
-    self.drawnSuppressSawDragEnd = !(scroll && scroll.isDragging);
     self.drawnSuppressArmOffset = offset;
     self.drawnSuppressHoldLogged = NO;
     [self diagLog:@"FG DRAWN suppress arm trigger=%@ dragging=%d offY=%.0f",
@@ -8800,8 +8901,6 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         self.drawnLastSelected = selected;
         self.drawnAnchorOffset = offset;
         self.drawnLastOffset = offset;
-        self.drawnSuppressCollapseUntil =
-            CFAbsoluteTimeGetCurrent() + 0.6;
         [self drawnRefreshTabSelection];
         [self drawnArmCollapseSuppressionWithTrigger:@"tab-switch"
                                               scroll:scroll offset:offset];
@@ -8818,6 +8917,10 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     if (identityChanged) {
         self.drawnAnchorOffset = offset;
         self.drawnLastOffset = offset;
+        if (self.drawnCollapseSuppressed) {
+            self.drawnSuppressArmOffset = offset;
+            self.drawnSuppressHoldLogged = NO;
+        }
         [self diagLog:@"FG DRAWN preserve navigation collapsed=%d sel=%ld scroll=%p offY=%.0f",
             (int)self.drawnCollapsed, (long)selected, scroll, offset];
         return;
@@ -8844,36 +8947,47 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     }
 
     // Expanded. Capsule-tap / tab-switch suppression first:
-    // the scroll already in motion at expand time must not
-    // re-collapse the bar. Drag state is polled every frame
-    // (also in the top zone, so a drag ending there is seen).
-    // Momentum (isDragging NO, isDecelerating YES) neither
-    // clears suppression nor collapses; only a fresh
-    // drag-begin — after any drag in progress at arm time has
-    // ended — clears it, re-anchoring at the clear offset so
-    // collapse is measured from the new drag, with no jump.
+    // momentum already in motion at expand time must not
+    // re-collapse the bar, but an actively sliding finger
+    // may collapse it directly (user refinement 2026-12-14:
+    // "如果有手指继续滑动则可以直接收缩"). Drag state is
+    // polled every frame, also in the top zone.
     if (self.drawnCollapseSuppressed) {
         BOOL dragging = scroll.isDragging;
-        if (!dragging) {
-            self.drawnSuppressSawDragEnd = YES;
-        } else if (self.drawnSuppressSawDragEnd) {
-            self.drawnCollapseSuppressed = NO;
-            self.drawnAnchorOffset = offset;
-            [self diagLog:@"FG DRAWN suppress clear fresh-drag offY=%.0f anchor=%.0f",
-                offset, self.drawnAnchorOffset];
-        }
-        if (self.drawnCollapseSuppressed) {
-            if (!self.drawnSuppressHoldLogged &&
-                offset - self.drawnSuppressArmOffset >
-                    kDrawnCollapseDistance) {
-                self.drawnSuppressHoldLogged = YES;
-                [self diagLog:@"FG DRAWN suppress hold offY=%.0f armOffY=%.0f dragging=%d decel=%d",
-                    offset, self.drawnSuppressArmOffset,
-                    (int)dragging, (int)scroll.isDecelerating];
+        if (dragging) {
+            // Active finger: normal anchor rule. Anchor tracks
+            // the minimum since expand; scrolling down past
+            // the threshold from it collapses immediately,
+            // even mid-drag. Momentum distance before the
+            // finger touched never counts, because the anchor
+            // tracked the offset while not dragging.
+            if (offset < self.drawnAnchorOffset) {
+                self.drawnAnchorOffset = offset;
             }
-            self.drawnAnchorOffset = offset;
+            if (offset > kDrawnTopOffset &&
+                offset - self.drawnAnchorOffset >
+                    kDrawnCollapseDistance) {
+                self.drawnCollapseSuppressed = NO;
+                [self diagLog:@"FG DRAWN suppress clear active-drag offY=%.0f anchor=%.0f",
+                    offset, self.drawnAnchorOffset];
+                [self drawnSetCollapsed:YES animated:YES
+                                trigger:@"scroll-down" offset:offset];
+            }
             return;
         }
+        // Finger off: momentum/inertia only. It never
+        // collapses; the anchor tracks it so a later fresh
+        // drag is measured from where the page settled.
+        if (!self.drawnSuppressHoldLogged &&
+            offset - self.drawnSuppressArmOffset >
+                kDrawnCollapseDistance) {
+            self.drawnSuppressHoldLogged = YES;
+            [self diagLog:@"FG DRAWN suppress hold offY=%.0f armOffY=%.0f dragging=%d decel=%d",
+                offset, self.drawnSuppressArmOffset,
+                (int)dragging, (int)scroll.isDecelerating];
+        }
+        self.drawnAnchorOffset = offset;
+        return;
     }
 
     // Anchor tracks the minimum offset since expand; collapse
@@ -8887,10 +9001,6 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         // Top zone is always expanded; anchor stays at the
         // minimum seen, so leaving the top zone scrolling down
         // collapses once past the threshold from that minimum.
-        return;
-    }
-    if (CFAbsoluteTimeGetCurrent() < self.drawnSuppressCollapseUntil) {
-        self.drawnAnchorOffset = offset;
         return;
     }
     if (offset - self.drawnAnchorOffset > kDrawnCollapseDistance) {
@@ -9176,6 +9286,10 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     if (hasScroll) {
         self.drawnAnchorOffset = offset;
         self.drawnLastOffset = offset;
+        if (self.drawnCollapseSuppressed) {
+            self.drawnSuppressArmOffset = offset;
+            self.drawnSuppressHoldLogged = NO;
+        }
     }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (now - self.drawnLastForegroundPreserveTime > 1.0) {
@@ -9324,10 +9438,10 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 - (void)drawnNextTapped:(id)sender { [self drawnTransportTapped:2]; }
 
 /// Left collapsed capsule tap: expand, staying on the current
-/// tab. Fresh-drag suppression is armed so the scroll already
-/// in motion (momentum) cannot immediately re-collapse the
-/// bar; only when the finger drags anew may scroll-down
-/// collapse it again (user requirement 2026-12-14).
+/// tab. Momentum-only suppression is armed so inertia already
+/// in motion cannot immediately re-collapse the bar, while a
+/// finger actively sliding still may (user requirements
+/// 2026-12-14).
 - (void)drawnCapsuleTapped:(id)sender {
     if (![self drawnActionsAllowed]) return;
     CGFloat offset = self.drawnLastOffset;
@@ -9346,11 +9460,10 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// Drawn tab button: switch tab (property assignment, same
 /// mechanism as the Safari side buttons), show expanded, and
 /// re-anchor on the new tab. Reselect pops to root, like the
-/// Safari buttons. Collapse is suppressed (brief time window
-/// plus fresh-drag suppression, same as capsule tap) so the
-/// new tab's restored offset or any scroll already in motion
-/// cannot instantly re-collapse it; a fresh drag re-enables
-/// scroll-down collapse as usual.
+/// Safari buttons. Momentum-only suppression (same as
+/// capsule tap) keeps the new tab's restored offset or any
+/// inertia already in motion from instantly re-collapsing
+/// it; an actively sliding finger may still collapse it.
 - (void)drawnTabButtonTapped:(UIButton *)sender {
     if (![self drawnActionsAllowed]) return;
     NSInteger index = sender.tag - 2000;
@@ -9375,7 +9488,6 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
                     forceCommit:YES changed:NULL stable:NULL];
     self.drawnAnchorOffset = offset;
     self.drawnLastOffset = offset;
-    self.drawnSuppressCollapseUntil = CFAbsoluteTimeGetCurrent() + 0.6;
     [self drawnRefreshTabSelection];
     [self drawnArmCollapseSuppressionWithTrigger:@"tab-switch"
                                           scroll:scroll offset:offset];
