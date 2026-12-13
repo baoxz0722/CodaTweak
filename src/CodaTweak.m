@@ -2404,19 +2404,11 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     // light-grey page, large-radius cards, hairline separators
     // inset to the card content, generous row heights. Dynamic
     // system colours keep dark mode correct automatically.
-    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    self.tableView.separatorColor = [UIColor separatorColor];
     self.tableView.separatorInset = UIEdgeInsetsMake(0, 20, 0, 20);
     self.tableView.rowHeight = 54;
     if (@available(iOS 15.0, *)) {
         self.tableView.sectionHeaderTopPadding = 18;
     }
-}
-
-/// Coda accent red (same red as the selected tab / native
-/// switch and segmented pill in Coda's settings).
-- (UIColor *)codaAccentColor {
-    return [UIColor colorWithRed:236.0/255.0 green:73.0/255.0 blue:73.0/255.0 alpha:1.0];
 }
 
 /// Large-radius card background for a cell, rounding only the
@@ -2458,7 +2450,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     UIView *header = [[UIView alloc] init];
     UILabel *label = [[UILabel alloc] init];
     label.text = title;
-    label.font = [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold];
+    label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
     label.textColor = [UIColor secondaryLabelColor];
     label.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:label];
@@ -2471,7 +2463,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
-    return [self tableView:tableView titleForHeaderInSection:section] ? 46 : 12;
+    return [self tableView:tableView titleForHeaderInSection:section] ? 36 : 12;
 }
 
 /// Grey explanatory footer below the card, aligned with card
@@ -2483,7 +2475,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     UILabel *label = [[UILabel alloc] init];
     label.text = title;
     label.numberOfLines = 0;
-    label.font = [UIFont systemFontOfSize:16 weight:UIFontWeightRegular];
+    label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
     label.textColor = [UIColor secondaryLabelColor];
     label.translatesAutoresizingMaskIntoConstraints = NO;
     [footer addSubview:label];
@@ -2571,7 +2563,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 label = [[UILabel alloc] init];
                 label.tag = 9001;
                 label.numberOfLines = 0;
-                label.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+                label.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
                 label.textColor = [UIColor secondaryLabelColor];
                 label.translatesAutoresizingMaskIntoConstraints = NO;
                 [cell.contentView addSubview:label];
@@ -2590,16 +2582,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagSwitchCell" forIndexPath:indexPath];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             cell.textLabel.text = @"诊断日志";
-            cell.textLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightRegular];
-            cell.textLabel.textColor = [UIColor labelColor];
-            cell.accessoryType = UITableViewCellAccessoryNone;
             UISwitch *sw = (UISwitch *)cell.accessoryView;
             if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
                 sw = [[UISwitch alloc] init];
                 [sw addTarget:self action:@selector(diagLogSwitchChanged:) forControlEvents:UIControlEventValueChanged];
                 cell.accessoryView = sw;
             }
-            sw.onTintColor = [self codaAccentColor];
             sw.on = [[CodaTweakManager sharedManager] diagLogEnabled];
             return cell;
         }
@@ -2610,19 +2598,17 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagClearCell" forIndexPath:indexPath];
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             cell.textLabel.text = self.copyFeedbackShown ? @"已复制" : @"复制到剪贴板";
-            cell.textLabel.textAlignment = NSTextAlignmentLeft;
-            cell.textLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightRegular];
-            cell.textLabel.textColor = [UIColor labelColor];
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.textLabel.textAlignment = NSTextAlignmentCenter;
+            cell.textLabel.textColor = [UIColor systemBlueColor];
+            cell.accessoryType = UITableViewCellAccessoryNone;
             return cell;
         }
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagClearCell" forIndexPath:indexPath];
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.textLabel.text = @"清空诊断日志";
-        cell.textLabel.textAlignment = NSTextAlignmentLeft;
-        cell.textLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightRegular];
-        cell.textLabel.textColor = [self codaAccentColor];
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.textLabel.textAlignment = NSTextAlignmentCenter;
+        cell.textLabel.textColor = [UIColor systemRedColor];
+        cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
     if (indexPath.section == 2) {
@@ -2634,10 +2620,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaUpdateCheckCell" forIndexPath:indexPath];
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             cell.textLabel.text = self.updateFeedbackText ?: @"检查更新";
-            cell.textLabel.textAlignment = NSTextAlignmentLeft;
-            cell.textLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightRegular];
-            cell.textLabel.textColor = [UIColor labelColor];
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.textLabel.textAlignment = NSTextAlignmentCenter;
+            cell.textLabel.textColor = [UIColor systemBlueColor];
+            cell.accessoryType = UITableViewCellAccessoryNone;
             return cell;
         }
         // v1.26 (repo link): the plugin-repo link row, at the very
@@ -2647,12 +2632,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaRepoLinkCell" forIndexPath:indexPath];
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.textLabel.text = @"插件仓库：github.com/meizijiu-18/CodaTweak";
-        cell.textLabel.textAlignment = NSTextAlignmentLeft;
-        cell.textLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightRegular];
-        cell.textLabel.textColor = [UIColor labelColor];
-        cell.textLabel.adjustsFontSizeToFitWidth = YES;
-        cell.textLabel.minimumScaleFactor = 0.72;
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.textLabel.textAlignment = NSTextAlignmentCenter;
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaStyleCell" forIndexPath:indexPath];
@@ -2661,18 +2643,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         UISegmentedControl *seg = [[UISegmentedControl alloc]
             initWithItems:@[@"原始版本", @"滚动收缩", @"Safari 风格"]];
         seg.translatesAutoresizingMaskIntoConstraints = NO;
-        // Native Coda segmented look: grey track, red selected
-        // pill with white semibold text.
-        seg.backgroundColor = [UIColor systemGray5Color];
-        seg.selectedSegmentTintColor = [self codaAccentColor];
-        [seg setTitleTextAttributes:@{
-            NSFontAttributeName: [UIFont systemFontOfSize:15 weight:UIFontWeightRegular],
-            NSForegroundColorAttributeName: [UIColor labelColor],
-        } forState:UIControlStateNormal];
-        [seg setTitleTextAttributes:@{
-            NSFontAttributeName: [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold],
-            NSForegroundColorAttributeName: [UIColor whiteColor],
-        } forState:UIControlStateSelected];
         [seg addTarget:self action:@selector(segmentedControlChanged:) forControlEvents:UIControlEventValueChanged];
         self.styleSegmentedControl = seg;
     }
