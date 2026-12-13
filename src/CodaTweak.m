@@ -2176,6 +2176,17 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) CGFloat drawnTransportCurveAnchorValue;
 @property (nonatomic, assign) CFTimeInterval drawnMorphLastTimestamp;
 @property (nonatomic, assign) BOOL drawnModalSuspended;
+// Window-level player pan/tap (drawn12): Safari's capsule
+// gestures live on the window and stay responsive through a
+// modal dismissal; the drawn player's view-level gestures
+// did not (user report 2026-12-14: after closing Now
+// Playing in scroll-collapse mode, swiping the player was
+// dead for a while; Safari style was fine). Same pattern:
+// one pan+tap pair per live window, delegate-gated by
+// location to the visible player rect.
+@property (nonatomic, strong) NSMutableSet<UIPanGestureRecognizer *> *drawnWindowPans;
+@property (nonatomic, strong) NSMutableSet<UITapGestureRecognizer *> *drawnWindowTaps;
+@property (nonatomic, assign) CFAbsoluteTime drawnModalResumeTime;
 @property (nonatomic, assign) CGFloat drawnAnchorOffset;
 @property (nonatomic, assign) CGFloat drawnLastOffset;
 @property (nonatomic, assign) NSInteger drawnLastSelected;
@@ -2375,7 +2386,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.30";
+    self.title = @"CodaTweak v1.31";
     return self;
 }
 
@@ -5626,6 +5637,46 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         CGRect f = [capsule convertRect:capsule.bounds toView:window];
         if (!CGRectContainsPoint(f, p)) return NO;
     }
+    // Drawn player window pan/tap (drawn12): accept only
+    // touches beginning inside the visible player rect
+    // (expanded player or compact pill; at the settled
+    // endpoints the hidden twin sits at the same morph rect,
+    // so checking both frames is exact), never on the
+    // transport buttons (they keep their own UIControl
+    // touches), scroll-collapse portrait only, and never
+    // while a modal is up — EXCEPT a modal already being
+    // dismissed, mirroring Safari fix #17: presentedView-
+    // Controller stays non-nil for the whole dismissal
+    // animation (~0.4s) and that window is exactly when the
+    // first swipe after closing Now Playing was eaten.
+    if ([self.drawnWindowPans containsObject:gestureRecognizer] ||
+        [self.drawnWindowTaps containsObject:gestureRecognizer]) {
+        if (!self.drawnActive) return NO;
+        if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return NO;
+        if (![self isPortraitInterface]) return NO;
+        UIViewController *presented = self.tabBarController.presentedViewController;
+        if (presented && !presented.isBeingDismissed) return NO;
+        UIWindow *window = touch.window ?: [self hostWindow];
+        if (!window || !self.drawnHost) return NO;
+        CGPoint p = [touch locationInView:window];
+        BOOL inside = NO;
+        for (UIView *player in @[self.drawnExpandedPlayer ?: [NSNull null],
+                                 self.drawnPill ?: [NSNull null]]) {
+            if (![player isKindOfClass:[UIView class]]) continue;
+            CGRect f = [player convertRect:player.bounds toView:window];
+            if (CGRectContainsPoint(f, p)) { inside = YES; break; }
+        }
+        if (!inside) return NO;
+        for (UIButton *button in @[self.drawnPrevButton ?: [NSNull null],
+                                   self.drawnNextButton ?: [NSNull null],
+                                   self.drawnExpandedPlayButton ?: [NSNull null],
+                                   self.drawnPillPlayButton ?: [NSNull null]]) {
+            if (![button isKindOfClass:[UIButton class]]) continue;
+            if (button.hidden || button.alpha < 0.01) continue;
+            CGRect f = [button convertRect:button.bounds toView:window];
+            if (CGRectContainsPoint(f, p)) return NO;
+        }
+    }
     return YES;
 }
 
@@ -8440,21 +8491,79 @@ static void collectAccessibleElementsInView(UIView *view,
     return content;
 }
 
-/// Tap + horizontal pan on a drawn player (expanded or compact).
-/// Tap waits for the pan to fail so a swipe never opens Now
-/// Playing. No swipe-up anywhere in this style.
-- (void)drawnAddPlayerGesturesTo:(UIView *)player {
-    UIPanGestureRecognizer *pan =
-        [[UIPanGestureRecognizer alloc] initWithTarget:self
-                                                action:@selector(drawnPlayerPan:)];
-    pan.delegate = self;
-    [player addGestureRecognizer:pan];
-    UITapGestureRecognizer *tap =
-        [[UITapGestureRecognizer alloc] initWithTarget:self
-                                                action:@selector(drawnPlayerTap:)];
-    tap.delegate = self;
-    [tap requireGestureRecognizerToFail:pan];
-    [player addGestureRecognizer:tap];
+/// Install the drawn player's pan + tap on the window (one
+/// pair per live window, exactly like Safari's capsule
+/// recognizers). Drawn12 fix (user report 2026-12-14: in
+/// scroll-collapse mode, after closing Now Playing, swiping
+/// the player did nothing for a while; Safari style was
+/// fine). Cause: the gestures lived on the player view, so
+/// they depended on hit-testing reaching it — during the
+/// dismissal the modal/transition view still covers the
+/// player, presentedViewController stays non-nil for the
+/// whole animation (drawnActionsAllowed rejected every
+/// action), and host z-order repair only ran on the 1s
+/// heartbeat. Safari is immune because its pan/tap live on
+/// the window, location-gated, with fix #17 treating a
+/// dismissing sheet as not open. Mirror that here: window
+/// recognizers + delegate location gate + dismissing-modal
+/// allowance. Tap waits for the pan to fail so a swipe never
+/// opens Now Playing. No swipe-up anywhere in this style.
+- (void)ensureDrawnWindowRecognizers {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self ensureDrawnWindowRecognizers]; });
+        return;
+    }
+    if (!self.enabled) return;
+    if (!self.drawnWindowPans) self.drawnWindowPans = [NSMutableSet set];
+    if (!self.drawnWindowTaps) self.drawnWindowTaps = [NSMutableSet set];
+    NSArray<UIWindow *> *windows = [UIApplication sharedApplication].windows;
+    NSMutableSet *deadPans = [NSMutableSet set];
+    for (UIPanGestureRecognizer *gr in self.drawnWindowPans) {
+        if (!gr.view || ![windows containsObject:gr.view]) [deadPans addObject:gr];
+    }
+    [self.drawnWindowPans minusSet:deadPans];
+    NSMutableSet *deadTaps = [NSMutableSet set];
+    for (UITapGestureRecognizer *gr in self.drawnWindowTaps) {
+        if (!gr.view || ![windows containsObject:gr.view]) [deadTaps addObject:gr];
+    }
+    [self.drawnWindowTaps minusSet:deadTaps];
+    for (UIWindow *window in windows) {
+        if (!window) continue;
+        UIPanGestureRecognizer *pan = nil;
+        for (UIPanGestureRecognizer *gr in self.drawnWindowPans) {
+            if (gr.view == window) { pan = gr; break; }
+        }
+        UITapGestureRecognizer *tap = nil;
+        for (UITapGestureRecognizer *gr in self.drawnWindowTaps) {
+            if (gr.view == window) { tap = gr; break; }
+        }
+        if (!pan) {
+            pan = [[UIPanGestureRecognizer alloc] initWithTarget:self
+                                                          action:@selector(drawnPlayerPan:)];
+            pan.delegate = self;
+            [window addGestureRecognizer:pan];
+            [self.drawnWindowPans addObject:pan];
+        }
+        if (!tap) {
+            tap = [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                          action:@selector(drawnPlayerTap:)];
+            tap.delegate = self;
+            [tap requireGestureRecognizerToFail:pan];
+            [window addGestureRecognizer:tap];
+            [self.drawnWindowTaps addObject:tap];
+        }
+    }
+}
+
+/// Log the first player gesture after a modal resume, with
+/// the delay since resume, so a returned log proves whether
+/// swipe/tap responsiveness is immediate now.
+- (void)drawnLogFirstGestureAfterResume:(NSString *)kind {
+    if (self.drawnModalResumeTime <= 0) return;
+    CFAbsoluteTime dt = CFAbsoluteTimeGetCurrent() - self.drawnModalResumeTime;
+    self.drawnModalResumeTime = 0;
+    [self diagLog:@"FG DRAWN first-gesture %@ dt=%.2fs after modal resume",
+        kind, dt];
 }
 
 /// Tab icon: the app's own tab-bar item image first (Coda's
@@ -8622,7 +8731,8 @@ static void collectAccessibleElementsInView(UIView *view,
     self.drawnPrevButton = prev;
     self.drawnExpandedPlayButton = play;
     self.drawnNextButton = next;
-    [self drawnAddPlayerGesturesTo:player];
+    // Player gestures are window-level (drawn12, see
+    // ensureDrawnWindowRecognizers) — none on the view itself.
 
     // Expanded tab glass: three buttons, icon + label.
     UIVisualEffectView *tabGlass = [self drawnGlassWithCornerRadius:31.0];
@@ -8723,7 +8833,7 @@ static void collectAccessibleElementsInView(UIView *view,
     self.drawnPillTitle = title;
     self.drawnPillSubtitle = subtitle;
     self.drawnPillPlayButton = play;
-    [self drawnAddPlayerGesturesTo:pill];
+    // (window-level gestures, see above)
 }
 
 /// Place every element at its geometry frame and lay out the tab
@@ -9585,10 +9695,25 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         self.drawnModalSuspended = modalUp;
         [self diagLog:@"FG DRAWN modal %@", modalUp ? @"suspend" : @"resume"];
         if (!modalUp) {
+            // Resume IMMEDIATELY on this frame (drawn12): host
+            // back above the tab view, visible, interactive,
+            // window recognizers re-ensured — never wait for
+            // the 1s heartbeat (that wait was the dead-swipe
+            // window after closing Now Playing).
+            self.drawnHost.hidden = NO;
+            self.drawnHost.userInteractionEnabled = YES;
+            [self drawnRefreshZOrder];
+            [self ensureDrawnWindowRecognizers];
+            self.drawnModalResumeTime = CFAbsoluteTimeGetCurrent();
             [self drawnRefreshTabSelection];
             [self refreshDrawnNowPlaying];
         }
     }
+    // Z-order every frame (cheap index checks, no-op when
+    // already right): below a modal that is up, above the tab
+    // view otherwise, repaired within one frame of any
+    // SwiftUI reordering instead of up to 1s later.
+    [self drawnRefreshZOrder];
     if (modalUp) return;
 
     // Page pushes/pops flip the page scheme without a tab
@@ -9933,6 +10058,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     // keep it hidden on heartbeat + display-link drift checks.
     [self maintainSafariBar];
     [self drawnRefreshZOrder];
+    [self ensureDrawnWindowRecognizers];
     [self drawnStartDisplayLink];
     [self startNowPlayingTimer];
     [self refreshDrawnNowPlaying];
@@ -9991,6 +10117,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     }
     [self maintainSafariBar];
     [self drawnRefreshZOrder];
+    [self ensureDrawnWindowRecognizers];
     [self drawnUpdateAppearance];
     [self drawnRefreshTabSelection];
     [self drawnStartDisplayLink];
@@ -10067,10 +10194,18 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 #pragma mark - Drawn bar actions
 
 - (BOOL)drawnActionsAllowed {
+    // A modal already being dismissed counts as not open
+    // (Safari fix #17, mirrored in drawn12):
+    // presentedViewController stays non-nil for the whole
+    // dismissal animation, and rejecting actions for that
+    // window ate the first swipe/tap after closing Now
+    // Playing. A modal fully up still blocks everything.
+    UIViewController *presented =
+        self.tabBarController.presentedViewController;
     return self.drawnActive && self.enabled && self.tabBarController &&
            [[self readStyle] isEqualToString:kStyleScrollCollapse] &&
            [self isPortraitInterface] &&
-           !self.tabBarController.presentedViewController;
+           (!presented || presented.isBeingDismissed);
 }
 
 /// Player tap (expanded or compact): open Now Playing via
@@ -10079,6 +10214,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 - (void)drawnPlayerTap:(UITapGestureRecognizer *)tap {
     if (tap.state != UIGestureRecognizerStateEnded) return;
     if (![self drawnActionsAllowed]) return;
+    [self drawnLogFirstGestureAfterResume:@"tap"];
     [self diagLog:@"FG DRAWN player-tap collapsed=%d", (int)self.drawnCollapsed];
     if ([self isShowNowPlayingFlagSet]) {
         [self diagLog:@"FG DRAWN player-tap already open, skip"];
@@ -10116,8 +10252,12 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 - (void)drawnPlayerPan:(UIPanGestureRecognizer *)pan {
     if (pan.state != UIGestureRecognizerStateEnded) return;
     if (![self drawnActionsAllowed]) return;
-    UIView *player = pan.view;
+    // Window-level recognizer (drawn12): pan.view is the
+    // window; measure translation in the visible player.
+    UIView *player = self.drawnCollapsed ? self.drawnPill
+                                         : self.drawnExpandedPlayer;
     if (!player) return;
+    [self drawnLogFirstGestureAfterResume:@"swipe"];
     CGPoint translation = [pan translationInView:player];
     CGPoint velocity = [pan velocityInView:player];
     if (fabs(translation.x) <= fabs(translation.y)) return;
