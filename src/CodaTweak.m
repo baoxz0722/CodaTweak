@@ -2164,6 +2164,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)traceRunSymbolScanOnce;
 - (void)foregroundAutoTapCurrentTab;
 - (void)foregroundReassertScrollCollapse;
+- (void)foregroundBounceTabForScrollCollapse;
 - (void)collectTabButtonsInView:(UIView *)view into:(NSMutableArray<UIControl *> *)out remaining:(NSInteger *)remaining;
 - (BOOL)isPortraitInterface;
 - (void)diagLogBottomZoneDump;
@@ -2719,11 +2720,19 @@ static NSString *CodaShortClassName(Class cls) {
         // the toggle forces UIKit to re-attach .onScrollDown to
         // the current tab's scroll view; the auto-tap alone cannot
         // do that because it re-selects the same tab.
+        // v1.30 (round 2): the toggle does NOT re-attach — the
+        // user's log proves it (toggle ran, getter back to 2,
+        // offY 866 -> 1492, bar never collapsed). The only thing
+        // proven to re-attach it is a TAB SWITCH, so the bounce
+        // below replays one synchronously (no delay, no
+        // animation) right after the toggle; the auto-tap stays
+        // as the last step (it is a no-op — "no targets").
         __weak typeof(strongSelf) weakTap = strongSelf;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             __strong typeof(weakTap) strongTap = weakTap;
             if (!strongTap) return;
             [strongTap foregroundReassertScrollCollapse];
+            [strongTap foregroundBounceTabForScrollCollapse];
             [strongTap foregroundAutoTapCurrentTab];
         });
     }];
@@ -2860,6 +2869,80 @@ static NSString *CodaShortClassName(Class cls) {
         CodaSetTabBarMinimizeBehavior(strongSelf.tabBarController, 2); // OnScrollDown
         [strongSelf diagLog:@"FG SC toggle ->2 getter=%ld", (long)CodaGetTabBarMinimizeBehavior(strongSelf.tabBarController)];
     });
+}
+
+/// v1.30 (scroll-collapse foreground fix, round 2): the property
+/// toggle above does NOT re-attach UIKit's .onScrollDown
+/// observation — the user's log proves it: the toggle ran (both
+/// FG SC toggle lines), the getter reads 2, the scroll view
+/// scrolled 866 -> 1492pt on the SAME pointer, but the tab bar
+/// never collapsed. The property value is correct; the disconnect
+/// is deeper than the value. The only thing proven to re-attach
+/// it is a TAB SWITCH (the user's manual fix is tapping another
+/// tab; a selection change makes UIKit re-resolve the scroll view
+/// for the newly selected tab). This replays exactly that switch,
+/// but SYNCHRONOUSLY: selectedIndex is set to another tab and
+/// immediately back in the same block, with no delay and no
+/// animation, so no runloop pass renders the other tab and the
+/// user should see no flash. UITabBarController performs the
+/// containment swap synchronously in setSelectedIndex:, so its
+/// minimize machinery sees two real selection changes (0->1,
+/// 1->0) and re-resolves the scroll view for the current tab;
+/// SwiftUI's TabView binding ends at the same value, so it should
+/// not re-render the other tab. The existing TRACE swizzle logs
+/// each change ("TRACE tabs selectedIndex X->Y"), and the two
+/// FG SC bounce lines below log the scroll offset before/after,
+/// so the test proves both that the bounce ran and that the
+/// offset survived. Scroll-collapse + portrait only; skipped
+/// while a sheet is presented. The v1.26 seventh pass switched
+/// tabs with a delay and made things worse — this one has no
+/// delay and no animation, which is the difference that should
+/// keep it invisible. If the log or the user reports a flash of
+/// the other tab or a scroll reset, that settles it and the bounce
+/// goes away. No setTabBarHidden is used.
+- (void)foregroundBounceTabForScrollCollapse {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self foregroundBounceTabForScrollCollapse]; });
+        return;
+    }
+    if (!self.enabled) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface]) {
+        [self diagLog:@"FG SC bounce skipped landscape"];
+        return;
+    }
+    if (![self refreshTabBarController]) {
+        [self diagLog:@"FG SC bounce no live tabs"];
+        return;
+    }
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs) {
+        [self diagLog:@"FG SC bounce no tabs"];
+        return;
+    }
+    if (tabs.presentedViewController) {
+        [self diagLog:@"FG SC bounce skipped sheet=%@", CodaShortClassName([tabs.presentedViewController class])];
+        return;
+    }
+    NSInteger sel = tabs.selectedIndex;
+    if (sel < 0 || sel > 2) {
+        [self diagLog:@"FG SC bounce bad sel=%ld", (long)sel];
+        return;
+    }
+    NSInteger other = (sel == 0) ? 1 : 0;
+    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+    CGFloat offYBefore = scroll ? scroll.contentOffset.y : -1;
+    [self diagLog:@"FG SC bounce sel=%ld ->%ld ->%ld offY=%.0f", (long)sel, (long)other, (long)sel, offYBefore];
+    @try {
+        tabs.selectedIndex = other;
+        tabs.selectedIndex = sel;
+    } @catch (NSException *e) {
+        [self diagLog:@"FG SC bounce failed %@", e.reason ?: @"?"];
+        return;
+    }
+    UIScrollView *scrollAfter = [self mainScrollViewForSelectedTab];
+    CGFloat offYAfter = scrollAfter ? scrollAfter.contentOffset.y : -1;
+    [self diagLog:@"FG SC bounce done sel=%ld scroll=%p offY=%.0f->%.0f", (long)tabs.selectedIndex, scrollAfter, offYBefore, offYAfter];
 }
 
 /// Recursive _UITabButton collector for foregroundAutoTapCurrentTab.
