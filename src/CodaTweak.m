@@ -2123,6 +2123,10 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, weak) CodaMarqueeLabel *titleMarquee;
 @property (nonatomic, weak) CodaMarqueeLabel *subtitleMarquee;
 @property (nonatomic, weak) UIButton *playPauseButton;
+// v1.30 Safari appearance mirroring (drawn11): resolved page
+// appearance for the Safari host, same any-Dark-wins rule as
+// the drawn bar. Unspecified until first resolve.
+@property (nonatomic, assign) UIUserInterfaceStyle safariAppearanceStyle;
 // v1.27 optimistic play/pause: the tap flips the icon at once so it
 // feels instant; the 1s timer / 0.5s refresh is the source of truth
 // and reconciles on the next sync. playPauseShowsPlaying is what the
@@ -2245,6 +2249,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)refreshDrawnNowPlaying;
 - (void)drawnHideAccessoryWithTabs:(UITabBarController *)tabs;
 - (void)drawnRefreshZOrder;
+- (void)safariUpdateAppearance;
 - (NSString *)readStyle;
 - (void)setStyle:(NSString *)style;
 // v1.26 (eighth pass, diagnostic only) forward declarations
@@ -2342,6 +2347,11 @@ static NSString *CodaShortClassName(Class cls) {
 // v1.26 (thirteenth pass): while YES, the "复制到剪贴板" row shows
 // "已复制" (restored to "复制到剪贴板" ~1.5s later).
 @property (nonatomic, assign) BOOL copyFeedbackShown;
+// 检查更新 row (below the repository row): in-flight guard
+// plus transient feedback text (正在检查… / 已是最新版本 /
+// 检查失败，请稍后再试); nil shows the plain 检查更新 title.
+@property (nonatomic, assign) BOOL updateCheckInFlight;
+@property (nonatomic, copy) NSString *updateFeedbackText;
 @end
 
 @implementation CodaPluginSettingsViewController
@@ -2362,6 +2372,7 @@ static NSString *CodaShortClassName(Class cls) {
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagSwitchCell"];
     // v1.26 (repo link): the plugin-repo link row at the very bottom.
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaRepoLinkCell"];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaUpdateCheckCell"];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -2395,11 +2406,11 @@ static NSString *CodaShortClassName(Class cls) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     // v1.26 (thirteenth pass): section 1 is now 4 rows — log text,
     // log switch, clear, copy to clipboard.
-    // v1.26 (repo link): section 2 is the repo link row, the very
-    // bottom of the panel.
+    // v1.26 (repo link): section 2 is the repo link row plus
+    // the 检查更新 row below it, at the very bottom.
     if (section == 0) return 1;
     if (section == 1) return 4;
-    return 1;
+    return 2;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -2477,6 +2488,18 @@ static NSString *CodaShortClassName(Class cls) {
         return cell;
     }
     if (indexPath.section == 2) {
+        if (indexPath.row == 1) {
+            // 检查更新 row, below the repository row. Same look
+            // as the repository row (centered, blue text); the
+            // title flips to transient feedback while checking
+            // / when already latest / on failure.
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaUpdateCheckCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = self.updateFeedbackText ?: @"检查更新";
+            cell.textLabel.textAlignment = NSTextAlignmentCenter;
+            cell.textLabel.textColor = [UIColor systemBlueColor];
+            return cell;
+        }
         // v1.26 (repo link): the plugin-repo link row, at the very
         // bottom of the panel, below the diagnostic-log section.
         // Same look as the copy/clear rows (centered, blue text);
@@ -2531,6 +2554,10 @@ static NSString *CodaShortClassName(Class cls) {
         [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
         return;
     }
+    if (indexPath.section == 2 && indexPath.row == 1) {
+        [self checkForUpdates];
+        return;
+    }
     if (indexPath.section == 1 && indexPath.row == 2) {
         CodaTweakManager *manager = [CodaTweakManager sharedManager];
         [manager.diagLogLines removeAllObjects];
@@ -2557,6 +2584,140 @@ static NSString *CodaShortClassName(Class cls) {
             [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
         });
     }
+}
+
+#pragma mark - Check for updates
+
+/// Numeric version components from a string like
+/// "CodaTweak v1.30" or tag "v1.31.2": first digit run with
+/// dots, split into integers. Empty when no digits found.
+- (NSArray<NSNumber *> *)versionComponentsFromString:(NSString *)string {
+    if (!string.length) return @[];
+    NSUInteger start = NSNotFound;
+    for (NSUInteger i = 0; i < string.length; i++) {
+        unichar c = [string characterAtIndex:i];
+        if (c >= '0' && c <= '9') { start = i; break; }
+    }
+    if (start == NSNotFound) return @[];
+    NSUInteger end = start;
+    while (end < string.length) {
+        unichar c = [string characterAtIndex:end];
+        if (!((c >= '0' && c <= '9') || c == '.')) break;
+        end++;
+    }
+    NSString *numeric = [string substringWithRange:NSMakeRange(start, end - start)];
+    NSMutableArray<NSNumber *> *components = [NSMutableArray array];
+    for (NSString *part in [numeric componentsSeparatedByString:@"."]) {
+        if (part.length) [components addObject:@([part integerValue])];
+    }
+    return components;
+}
+
+/// YES when candidate is numerically newer than current
+/// (component-wise, missing components count as 0).
+- (BOOL)version:(NSArray<NSNumber *> *)candidate
+    isNewerThan:(NSArray<NSNumber *> *)current {
+    NSUInteger count = MAX(candidate.count, current.count);
+    for (NSUInteger i = 0; i < count; i++) {
+        NSInteger c = i < candidate.count ? candidate[i].integerValue : 0;
+        NSInteger v = i < current.count ? current[i].integerValue : 0;
+        if (c != v) return c > v;
+    }
+    return NO;
+}
+
+/// Show transient feedback in the 检查更新 row, reverting
+/// to the plain title after ~2s (unless superseded).
+- (void)showUpdateFeedback:(NSString *)text {
+    self.updateFeedbackText = text;
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
+                  withRowAnimation:UITableViewRowAnimationNone];
+    if (!text) return;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (![strongSelf.updateFeedbackText isEqualToString:text]) return;
+        strongSelf.updateFeedbackText = nil;
+        [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
+                            withRowAnimation:UITableViewRowAnimationNone];
+    });
+}
+
+/// 检查更新: query the latest GitHub release of
+/// meizijiu-18/CodaTweak, compare its tag numerically with
+/// the current plugin version (parsed from the settings
+/// title, e.g. v1.30 test / v1.29 official). Newer: open
+/// the release page in Safari. Equal/older: 已是最新版本.
+/// Network/parse failure: brief failure text, no crash.
+- (void)checkForUpdates {
+    if (self.updateCheckInFlight) return;
+    self.updateCheckInFlight = YES;
+    [self showUpdateFeedback:@"正在检查…"];
+    NSURL *url = [NSURL URLWithString:
+        @"https://api.github.com/repos/meizijiu-18/CodaTweak/releases/latest"];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.timeoutInterval = 15.0;
+    [request setValue:@"application/vnd.github+json"
+        forHTTPHeaderField:@"Accept"];
+    [request setValue:@"CodaTweak" forHTTPHeaderField:@"User-Agent"];
+    NSArray<NSNumber *> *current =
+        [self versionComponentsFromString:self.title];
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession]
+        dataTaskWithRequest:request
+          completionHandler:^(NSData *data, NSURLResponse *response,
+                              NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.updateCheckInFlight = NO;
+            id json = nil;
+            if (!error && data.length) {
+                json = [NSJSONSerialization JSONObjectWithData:data
+                                                       options:0
+                                                         error:NULL];
+            }
+            NSString *tag = nil;
+            NSString *htmlURL = nil;
+            if ([json isKindOfClass:[NSDictionary class]]) {
+                id tagValue = ((NSDictionary *)json)[@"tag_name"];
+                if ([tagValue isKindOfClass:[NSString class]]) tag = tagValue;
+                id urlValue = ((NSDictionary *)json)[@"html_url"];
+                if ([urlValue isKindOfClass:[NSString class]]) htmlURL = urlValue;
+            }
+            NSArray<NSNumber *> *latest =
+                [strongSelf versionComponentsFromString:tag];
+            if (!tag.length || !latest.count || !current.count) {
+                [[CodaTweakManager sharedManager]
+                    diagLog:@"UPDATE check failed error=%@ tag=%@",
+                    error.localizedDescription ?: @"none", tag ?: @"none"];
+                [strongSelf showUpdateFeedback:@"检查失败，请稍后再试"];
+                return;
+            }
+            if ([strongSelf version:latest isNewerThan:current]) {
+                [[CodaTweakManager sharedManager]
+                    diagLog:@"UPDATE available tag=%@ current=%@",
+                    tag, strongSelf.title ?: @""];
+                [strongSelf showUpdateFeedback:nil];
+                NSURL *page = [NSURL URLWithString:htmlURL ?: @""];
+                if (!page) {
+                    page = [NSURL URLWithString:
+                        @"https://github.com/meizijiu-18/CodaTweak/releases/latest"];
+                }
+                [[UIApplication sharedApplication] openURL:page
+                                                   options:@{}
+                                         completionHandler:nil];
+            } else {
+                [[CodaTweakManager sharedManager]
+                    diagLog:@"UPDATE latest tag=%@ current=%@",
+                    tag, strongSelf.title ?: @""];
+                [strongSelf showUpdateFeedback:@"已是最新版本"];
+            }
+        });
+    }];
+    [task resume];
 }
 
 /// v1.26 (thirteenth pass): the diagnostic-log switch. Off stops
@@ -3598,6 +3759,7 @@ static NSString *CodaShortClassName(Class cls) {
         [self ensureCapsuleWindowRecognizers];
         if (!self.barHost) [self showBarRow];
         [self refreshBarVisibility];
+        [self safariUpdateAppearance];
     } else {
         [self drawnRefreshZOrder];
     }
@@ -4295,6 +4457,7 @@ static NSString *CodaShortClassName(Class cls) {
     // live at once and break the row's layout (side buttons pressed
     // onto the capsule, v10 screenshot).
     if (self.barHost && self.barHost.superview == window) {
+        [self safariUpdateAppearance];
         [self refreshTabButtons];
         [self refreshBarVisibility];
         // v1.27 fix #16 (passthrough): window pan/tap for the
@@ -4330,6 +4493,7 @@ static NSString *CodaShortClassName(Class cls) {
         [self.barHost setNeedsLayout];
         [self.barHost layoutIfNeeded];
     }
+    [self safariUpdateAppearance];
     [self refreshTabButtons];
     [self refreshBarVisibility];
     // v1.27 fix #16 (passthrough): window pan/tap for the capsule.
@@ -7284,6 +7448,104 @@ static void collectAccessibleElementsInView(UIView *view,
     return CGRectZero;
 }
 
+#pragma mark - Safari appearance mirroring
+
+/// Resolve the interface style the Safari bar should wear:
+/// the same any-Dark-wins page verdict as the drawn bar
+/// (drawnResolveAppearanceStyle). The Safari host sits on
+/// the window and inherits its light traits, so over a dark
+/// page in light mode its glass rendered washed-out white
+/// with dark content (user report 2026-12-14: Safari style
+/// has the same light-mode whiteness the drawn bar had).
+/// Page-side sources: current tab's main scroll view, the
+/// located native accessory, the native tab bar.
+- (UIUserInterfaceStyle)safariResolveAppearanceStyle:(NSString **)outDetail {
+    UITabBarController *tabs = self.tabBarController;
+    UIWindow *window = [self hostWindow];
+    UIUserInterfaceStyle winStyle = window ?
+        window.traitCollection.userInterfaceStyle :
+        UIUserInterfaceStyleUnspecified;
+    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+    UIUserInterfaceStyle scrollStyle = scroll ?
+        scroll.traitCollection.userInterfaceStyle :
+        UIUserInterfaceStyleUnspecified;
+    UIUserInterfaceStyle accStyle = self.accessoryView ?
+        self.accessoryView.traitCollection.userInterfaceStyle :
+        UIUserInterfaceStyleUnspecified;
+    UIUserInterfaceStyle tabStyle = tabs ?
+        tabs.tabBar.traitCollection.userInterfaceStyle :
+        UIUserInterfaceStyleUnspecified;
+    UIUserInterfaceStyle resolved = UIUserInterfaceStyleLight;
+    if (winStyle == UIUserInterfaceStyleDark ||
+        scrollStyle == UIUserInterfaceStyleDark ||
+        accStyle == UIUserInterfaceStyleDark ||
+        tabStyle == UIUserInterfaceStyleDark) {
+        resolved = UIUserInterfaceStyleDark;
+    }
+    if (outDetail) {
+        *outDetail = [NSString stringWithFormat:
+            @"win=%ld scroll=%ld acc=%ld tab=%ld",
+            (long)winStyle, (long)scrollStyle,
+            (long)accStyle, (long)tabStyle];
+    }
+    return resolved;
+}
+
+/// Border CGColors do not re-resolve on trait change; walk
+/// the Safari row's glass views (side buttons + capsule)
+/// and refresh them for the resolved style.
+- (void)safariRefreshGlassBordersInView:(UIView *)view
+                                 border:(CGColorRef)border {
+    if ([view isKindOfClass:[UIVisualEffectView class]]) {
+        view.layer.borderColor = border;
+    }
+    for (UIView *sub in view.subviews) {
+        [self safariRefreshGlassBordersInView:sub border:border];
+    }
+}
+
+/// Apply the resolved style to the Safari host (glass +
+/// dynamic colours follow the override) with explicit
+/// foregrounds like the drawn bar: white content over a
+/// dark page in light mode. Light pages and system dark
+/// mode keep the original colours exactly. Appearance
+/// only — geometry, gestures and the selected accent are
+/// untouched. Change-only: no work and no log unless the
+/// style actually flips. Re-resolved on maintain (1s
+/// heartbeat + page appearance), showBarRow and the 1s
+/// Now Playing refresh, so page pushes flip it promptly.
+- (void)safariUpdateAppearance {
+    if (!self.barHost || self.drawnActive) return;
+    if (![[self readStyle] isEqualToString:kStyleSafari]) return;
+    NSString *detail = nil;
+    UIUserInterfaceStyle style =
+        [self safariResolveAppearanceStyle:&detail];
+    if (style == self.safariAppearanceStyle &&
+        self.barHost.overrideUserInterfaceStyle == style) return;
+    self.safariAppearanceStyle = style;
+    self.barHost.overrideUserInterfaceStyle = style;
+    BOOL dark = (style == UIUserInterfaceStyleDark);
+    BOOL pageDarkInLight = dark &&
+        [self hostWindow].traitCollection.userInterfaceStyle !=
+            UIUserInterfaceStyleDark;
+    UIColor *primary = pageDarkInLight
+        ? [UIColor whiteColor] : [UIColor labelColor];
+    UIColor *secondary = pageDarkInLight
+        ? [UIColor colorWithWhite:1.0 alpha:0.65]
+        : [UIColor secondaryLabelColor];
+    self.titleMarquee.textColor = primary;
+    self.subtitleMarquee.textColor = secondary;
+    self.playPauseButton.tintColor = primary;
+    UITraitCollection *traits =
+        [UITraitCollection traitCollectionWithUserInterfaceStyle:style];
+    CGColorRef border = [[UIColor separatorColor]
+        resolvedColorWithTraitCollection:traits].CGColor;
+    [self safariRefreshGlassBordersInView:self.barRow border:border];
+    [self refreshTabButtons];
+    [self diagLog:@"FG SAFARI appearance %@ %@",
+        dark ? @"dark" : @"light", detail ?: @""];
+}
+
 #pragma mark - Tab button highlight
 
 - (void)refreshTabButtons {
@@ -7291,10 +7553,20 @@ static void collectAccessibleElementsInView(UIView *view,
     if (!tabs) return;
     NSInteger selected = tabs.selectedIndex;
     UIColor *accent = [self accentColor];
+    // Page dark in light mode (Safari appearance mirroring):
+    // unselected side icons go white like native over dark
+    // glass. Light pages and system dark mode keep the
+    // original secondary colour exactly.
+    BOOL pageDarkInLight =
+        self.safariAppearanceStyle == UIUserInterfaceStyleDark &&
+        [self hostWindow].traitCollection.userInterfaceStyle !=
+            UIUserInterfaceStyleDark;
+    UIColor *unselected = pageDarkInLight
+        ? [UIColor whiteColor] : [UIColor secondaryLabelColor];
     self.homeButton.tintColor =
-        (selected == 0) ? accent : [UIColor secondaryLabelColor];
+        (selected == 0) ? accent : unselected;
     self.libraryButton.tintColor =
-        (selected == 2) ? accent : [UIColor secondaryLabelColor];
+        (selected == 2) ? accent : unselected;
     // Icons: keep them in sync with the app's own tab bar (v4). The
     // tab-bar items may not have existed when the row was first built,
     // so re-read them here; only swap when the image actually changed.
@@ -7475,6 +7747,7 @@ static void collectAccessibleElementsInView(UIView *view,
     }
     // else: inside the grace window and the sync disagrees — keep
     // the optimistic icon for this tick.
+    [self safariUpdateAppearance];
     [self refreshTabButtons];
     [self refreshBarVisibility];
 }
@@ -9792,9 +10065,14 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 
 /// Drawn tab button: switch tab (property assignment, same
 /// mechanism as the Safari side buttons), show expanded, and
-/// re-anchor on the new tab. Reselect pops to root, like the
-/// Safari buttons. Momentum-only suppression (same as
-/// capsule tap) keeps the new tab's restored offset or any
+/// re-anchor on the new tab. Reselect returns the page to
+/// the top like native (user report 2026-12-14: expanded,
+/// tapping the selected tab did nothing): pop to root when
+/// a navigation stack is actually pushed, otherwise scroll
+/// the current tab's main scroll view to its top (animated,
+/// top = -adjustedContentInset.top). Momentum-only
+/// suppression (same as capsule tap) keeps the new tab's
+/// restored offset, the animated scroll-to-top, or any
 /// inertia already in motion from instantly re-collapsing
 /// it; an actively sliding finger may still collapse it.
 - (void)drawnTabButtonTapped:(UIButton *)sender {
@@ -9807,12 +10085,58 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         (long)tabs.selectedIndex, (long)index, names[(NSUInteger)index]];
     if (tabs.selectedIndex == index) {
         UIViewController *vc = tabs.selectedViewController;
-        if ([vc isKindOfClass:[UINavigationController class]]) {
-            [(UINavigationController *)vc popToRootViewControllerAnimated:YES];
+        UINavigationController *nav =
+            [vc isKindOfClass:[UINavigationController class]]
+                ? (UINavigationController *)vc
+                : vc.navigationController;
+        if (nav && nav.viewControllers.count > 1) {
+            // Pushed stack: native re-tap pops to root first.
+            // The tick's navigation-identity change re-anchors
+            // and preserves the (expanded) state.
+            [self diagLog:@"FG DRAWN reselect pop-to-root sel=%ld depth=%ld",
+                (long)index, (long)nav.viewControllers.count];
+            [nav popToRootViewControllerAnimated:YES];
+            [self drawnRefreshTabSelection];
+            [self drawnSetCollapsed:NO animated:YES
+                            trigger:@"reselect"
+                             offset:self.drawnLastOffset];
+            return;
         }
-    } else {
-        tabs.selectedIndex = index;
+        UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+        if (!scroll) {
+            [self diagLog:@"FG DRAWN reselect-top no-scroll sel=%ld",
+                (long)index];
+            [self drawnSetCollapsed:NO animated:YES
+                            trigger:@"reselect-top"
+                             offset:self.drawnLastOffset];
+            return;
+        }
+        CGFloat topOffset = -scroll.adjustedContentInset.top;
+        CGFloat fromOffset = scroll.contentOffset.y;
+        self.drawnLastSelected = index;
+        self.drawnScrollView = scroll;
+        self.drawnAnchorOffset = topOffset;
+        self.drawnLastOffset = fromOffset;
+        [self drawnRefreshTabSelection];
+        // Suppression armed at the starting offset: the
+        // animated scroll up (finger off) must not collapse
+        // the bar on the way (the normal anchor rule would,
+        // measured from the top anchor); a finger grab +
+        // drag down still collapses from the catch point.
+        [self drawnArmCollapseSuppressionWithTrigger:@"reselect-top"
+                                              scroll:scroll
+                                              offset:fromOffset];
+        [self drawnSetCollapsed:NO animated:YES
+                        trigger:@"reselect-top" offset:fromOffset];
+        [scroll setContentOffset:CGPointMake(scroll.contentOffset.x,
+                                              topOffset)
+                        animated:YES];
+        [self diagLog:@"FG DRAWN reselect-top sel=%ld %@ fromOffY=%.0f topOffY=%.0f insetTop=%.0f",
+            (long)index, names[(NSUInteger)index], fromOffset,
+            topOffset, scroll.adjustedContentInset.top];
+        return;
     }
+    tabs.selectedIndex = index;
     self.drawnLastSelected = index;
     self.drawnScrollView = nil;
     CGFloat offset = 0;
