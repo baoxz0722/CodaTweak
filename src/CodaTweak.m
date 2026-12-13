@@ -2141,6 +2141,8 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, weak) UIButton *drawnExpandedPlayButton;
 @property (nonatomic, weak) UIButton *drawnNextButton;
 @property (nonatomic, strong) UIVisualEffectView *drawnTabGlass;
+@property (nonatomic, weak) UIView *drawnTabHighlight;
+@property (nonatomic, assign) UIUserInterfaceStyle drawnAppearanceStyle;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *drawnTabButtons;
 @property (nonatomic, strong) NSMutableArray<UIImageView *> *drawnTabIcons;
 @property (nonatomic, strong) NSMutableArray<UILabel *> *drawnTabLabels;
@@ -7960,6 +7962,19 @@ static void collectAccessibleElementsInView(UIView *view,
     UIVisualEffectView *tabGlass = [self drawnGlassWithCornerRadius:31.0];
     [host addSubview:tabGlass];
     self.drawnTabGlass = tabGlass;
+    // Selected-tab button-shaped highlight, like native: a dark
+    // translucent capsule behind the selected tab, spanning most
+    // of its slot (user-confirmed requirement 2026-12-14:
+    // "要求和原版一样，底部选中时有一个按钮形状"). Added before
+    // the buttons so it sits behind icon + label; positioned by
+    // drawnLayoutElements / drawnRefreshTabSelection.
+    UIView *highlight = [[UIView alloc] init];
+    highlight.userInteractionEnabled = NO;
+    highlight.layer.cornerRadius = 26.0;
+    highlight.layer.masksToBounds = YES;
+    highlight.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.10];
+    [tabGlass.contentView addSubview:highlight];
+    self.drawnTabHighlight = highlight;
     self.drawnTabButtons = [NSMutableArray array];
     self.drawnTabIcons = [NSMutableArray array];
     self.drawnTabLabels = [NSMutableArray array];
@@ -8051,11 +8066,109 @@ static void collectAccessibleElementsInView(UIView *view,
         UILabel *label = self.drawnTabLabels[(NSUInteger)i];
         label.frame = CGRectMake(0, tabH - 20.0, tabW, 14.0);
     }
+    // Selected highlight: most of the slot width, most of the bar
+    // height, inset a few pt from the bar edges (native look).
+    NSInteger sel = self.tabBarController ?
+        self.tabBarController.selectedIndex : 0;
+    if (sel < 0 || sel > 2) sel = 0;
+    self.drawnTabHighlight.frame =
+        CGRectMake(tabW * sel + 5.0, 4.0, tabW - 10.0, tabH - 8.0);
     self.drawnCapsuleButton.frame = self.drawnCapsule.bounds;
     CGFloat capW = self.drawnCapsuleFrame.size.width;
     CGFloat capH = self.drawnCapsuleFrame.size.height;
     self.drawnCapsuleIcon.frame =
         CGRectMake((capW - 27.0) / 2.0, (capH - 27.0) / 2.0, 27.0, 27.0);
+}
+
+/// Resolve the interface style the drawn bar should wear.
+/// Root cause of the whitish glass (user screenshot
+/// 2026-12-14, light mode over a dark album page): the drawn
+/// host sits on the WINDOW and inherits its light traits, so
+/// UIGlassEffect renders light and labelColor renders black.
+    /// The native bar stays dark because Coda's detail pages set
+    /// a dark colour scheme locally (artwork background verdict)
+    /// and iOS 26 chrome adapts to the page. Mirror that verdict:
+    /// if any page-side source (current scroll view, hidden
+    /// native accessory, native tab bar) resolves Dark while the
+    /// window is Light, the page is dark; a dark window is dark;
+    /// otherwise light. Safari style is untouched (separate host,
+    /// no override applied there).
+- (UIUserInterfaceStyle)drawnResolveAppearanceStyle:(NSString **)outDetail {
+    UITabBarController *tabs = self.tabBarController;
+    UIWindow *window = [self hostWindow];
+    UIUserInterfaceStyle winStyle = window ?
+        window.traitCollection.userInterfaceStyle :
+        UIUserInterfaceStyleUnspecified;
+    UIUserInterfaceStyle scrollStyle = self.drawnScrollView ?
+        self.drawnScrollView.traitCollection.userInterfaceStyle :
+        UIUserInterfaceStyleUnspecified;
+    UIUserInterfaceStyle accStyle = self.drawnHiddenAccessory ?
+        self.drawnHiddenAccessory.traitCollection.userInterfaceStyle :
+        UIUserInterfaceStyleUnspecified;
+    UIUserInterfaceStyle tabStyle = tabs ?
+        tabs.tabBar.traitCollection.userInterfaceStyle :
+        UIUserInterfaceStyleUnspecified;
+    UIUserInterfaceStyle resolved = UIUserInterfaceStyleLight;
+    if (winStyle == UIUserInterfaceStyleDark ||
+        scrollStyle == UIUserInterfaceStyleDark ||
+        accStyle == UIUserInterfaceStyleDark ||
+        tabStyle == UIUserInterfaceStyleDark) {
+        resolved = UIUserInterfaceStyleDark;
+    }
+    if (outDetail) {
+        *outDetail = [NSString stringWithFormat:
+            @"win=%ld scroll=%ld acc=%ld tab=%ld",
+            (long)winStyle, (long)scrollStyle,
+            (long)accStyle, (long)tabStyle];
+    }
+    return resolved;
+}
+
+/// Apply the resolved style to the drawn host (glass + dynamic
+/// colours follow the override) and set explicit foreground
+/// colours like native: white over dark glass, dark over light
+/// glass, selected tab Coda red, capsule icon red. Change-only:
+/// no work and no log unless the style actually flips.
+- (void)drawnUpdateAppearance {
+    if (!self.drawnHost) return;
+    NSString *detail = nil;
+    UIUserInterfaceStyle style =
+        [self drawnResolveAppearanceStyle:&detail];
+    if (style == self.drawnAppearanceStyle &&
+        self.drawnHost.overrideUserInterfaceStyle == style) return;
+    self.drawnAppearanceStyle = style;
+    self.drawnHost.overrideUserInterfaceStyle = style;
+    BOOL dark = (style == UIUserInterfaceStyleDark);
+    UIColor *primary = dark ? [UIColor whiteColor]
+                            : [UIColor labelColor];
+    UIColor *secondary = dark ?
+        [UIColor colorWithWhite:1.0 alpha:0.65] :
+        [UIColor secondaryLabelColor];
+    self.drawnExpandedTitle.textColor = primary;
+    self.drawnPillTitle.textColor = primary;
+    self.drawnExpandedSubtitle.textColor = secondary;
+    self.drawnPillSubtitle.textColor = secondary;
+    self.drawnPrevButton.tintColor = primary;
+    self.drawnExpandedPlayButton.tintColor = primary;
+    self.drawnNextButton.tintColor = primary;
+    self.drawnPillPlayButton.tintColor = primary;
+    // Border CGColor does not re-resolve on trait change; refresh.
+    UITraitCollection *traits =
+        [UITraitCollection traitCollectionWithUserInterfaceStyle:style];
+    CGColorRef border = [[UIColor separatorColor]
+        resolvedColorWithTraitCollection:traits].CGColor;
+    self.drawnExpandedPlayer.layer.borderColor = border;
+    self.drawnTabGlass.layer.borderColor = border;
+    self.drawnCapsule.layer.borderColor = border;
+    self.drawnPill.layer.borderColor = border;
+    // Selected highlight: dark translucent over dark glass,
+    // subtle dark wash over light glass (native look).
+    self.drawnTabHighlight.backgroundColor = dark ?
+        [UIColor colorWithWhite:0.0 alpha:0.38] :
+        [UIColor colorWithWhite:0.0 alpha:0.08];
+    [self drawnRefreshTabSelection];
+    [self diagLog:@"FG DRAWN appearance %@ %@",
+        dark ? @"dark" : @"light", detail ?: @""];
 }
 
 /// Selected-tab highlight + capsule icon. Selected is Coda red
@@ -8072,7 +8185,11 @@ static void collectAccessibleElementsInView(UIView *view,
     NSInteger selected = tabs.selectedIndex;
     UIColor *accent = [UIColor colorWithRed:0.925 green:0.286
                                        blue:0.286 alpha:1.0];
-    UIColor *grey = [UIColor secondaryLabelColor];
+    // Unselected follows native: white over dark glass,
+    // grey over light glass.
+    UIColor *grey = (self.drawnAppearanceStyle ==
+                     UIUserInterfaceStyleDark) ?
+        [UIColor whiteColor] : [UIColor secondaryLabelColor];
     for (NSInteger i = 0; i < (NSInteger)self.drawnTabButtons.count; i++) {
         BOOL isSelected = (i == selected);
         UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
@@ -8085,6 +8202,29 @@ static void collectAccessibleElementsInView(UIView *view,
         UIImage *icon = [self drawnTabIconAtIndex:selected source:NULL];
         if (icon) self.drawnCapsuleIcon.image = icon;
         self.drawnCapsuleIcon.tintColor = accent;
+        // Move the button-shaped highlight to the selected slot.
+        CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+        CGFloat tabH = self.drawnTabFrame.size.height;
+        if (tabW > 0 && tabH > 0 && self.drawnTabHighlight) {
+            CGRect target = CGRectMake(tabW * selected + 5.0, 4.0,
+                                       tabW - 10.0, tabH - 8.0);
+            if (!CGRectEqualToRect(self.drawnTabHighlight.frame,
+                                   target)) {
+                if (self.drawnHost.window &&
+                    !CGRectIsEmpty(self.drawnTabHighlight.frame) &&
+                    !self.drawnAnimating) {
+                    [UIView animateWithDuration:0.25
+                                          delay:0
+                                        options:UIViewAnimationOptionCurveEaseInOut |
+                                                UIViewAnimationOptionBeginFromCurrentState
+                                     animations:^{
+                        self.drawnTabHighlight.frame = target;
+                    } completion:nil];
+                } else {
+                    self.drawnTabHighlight.frame = target;
+                }
+            }
+        }
     }
 }
 
@@ -8263,6 +8403,10 @@ static void collectAccessibleElementsInView(UIView *view,
         }
     }
     if (modalUp) return;
+
+    // Page pushes/pops flip the page scheme without a tab
+    // switch; re-resolve every frame (change-only inside).
+    [self drawnUpdateAppearance];
 
     CGFloat offset = 0;
     if (![self drawnCurrentOffset:&offset]) return;
@@ -8470,6 +8614,7 @@ static void collectAccessibleElementsInView(UIView *view,
     self.drawnLastSelected = tabs.selectedIndex;
     self.drawnScrollView = nil;
     [self drawnLayoutElements];
+    [self drawnUpdateAppearance];
     [self drawnRefreshTabSelection];
     // Hide native tab bar + accessory (Safari machinery) and
     // keep it hidden on heartbeat + display-link drift checks.
@@ -8524,6 +8669,7 @@ static void collectAccessibleElementsInView(UIView *view,
     }
     [self maintainSafariBar];
     [self drawnRefreshZOrder];
+    [self drawnUpdateAppearance];
     [self drawnRefreshTabSelection];
     [self drawnStartDisplayLink];
     [self refreshDrawnNowPlaying];
