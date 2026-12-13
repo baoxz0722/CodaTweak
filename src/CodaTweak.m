@@ -2022,6 +2022,12 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) CFAbsoluteTime diagStartTime;
 @property (nonatomic, assign) CFAbsoluteTime lastForegroundReturnTime;
 @property (nonatomic, assign) BOOL foregroundObserverInstalled;
+// v1.30 keep-collapsed (method B): YES while the tab bar is held
+// collapsed after a foreground return because the content was
+// already scrolled down; peakY is the deepest offset seen while
+// holding, so scrolling back up restores the bar.
+@property (nonatomic, assign) BOOL scrollCollapseKeepHidden;
+@property (nonatomic, assign) CGFloat scrollCollapseKeepHiddenPeakY;
 @property (nonatomic, assign) NSInteger lastDiagSelectedIndex;
 @property (nonatomic, assign) NSInteger lastDiagGetter;
 @property (nonatomic, assign) NSUInteger lastDiagTabsAddress;
@@ -2163,6 +2169,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)traceShowNowPlayingTick;
 - (void)traceRunSymbolScanOnce;
 - (void)foregroundAutoTapCurrentTab;
+- (void)foregroundKeepCollapsedIfScrolled;
 - (void)collectTabButtonsInView:(UIView *)view into:(NSMutableArray<UIControl *> *)out remaining:(NSInteger *)remaining;
 - (BOOL)isPortraitInterface;
 - (void)diagLogBottomZoneDump;
@@ -2215,7 +2222,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.29";
+    self.title = @"CodaTweak v1.30";
     return self;
 }
 
@@ -2716,7 +2723,12 @@ static NSString *CodaShortClassName(Class cls) {
         __weak typeof(strongSelf) weakTap = strongSelf;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             __strong typeof(weakTap) strongTap = weakTap;
-            if (strongTap) [strongTap foregroundAutoTapCurrentTab];
+            if (!strongTap) return;
+            // v1.30 keep-collapsed (method B): hold the bar
+            // collapsed when the content is already scrolled down,
+            // before the (no-op) auto-tap.
+            [strongTap foregroundKeepCollapsedIfScrolled];
+            [strongTap foregroundAutoTapCurrentTab];
         });
     }];
 }
@@ -2804,6 +2816,67 @@ static NSString *CodaShortClassName(Class cls) {
     } @catch (NSException *e) {
         [self diagLog:@"FG auto-tap failed sel=%ld %@", (long)sel, e.reason ?: @"?"];
     }
+}
+
+/// v1.30 keep-collapsed (method B): on a foreground return, if
+/// the content is already scrolled down, HOLD the tab bar collapsed
+/// instead of letting it expand. The native scroll observation is
+/// detached after a return (round 1 toggle and round 2 synchronous
+/// tab bounce both ran and did not re-attach it), so the bar comes
+/// back expanded at offY >> 0 and no scroll-down can collapse it
+/// again. This does not fix the observation — it removes the
+/// symptom: a bar that is already collapsed has nothing to
+/// collapse. Mechanism: the same iOS 26 setTabBarHidden:animated:
+/// API the native minimise drives (the user explicitly directed
+/// this approach on 2026-12-13). The mini-player accessory is a
+/// separate container and stays visible, exactly as in the native
+/// minimised state. The hold is released by maintainScrollCollapse
+/// (1s heartbeat + every page appearance) when the user scrolls
+/// back up. Only in scroll-collapse style and portrait; never
+/// while a sheet is presented; never hides when the content is
+/// near the top or when no scroll view can be found.
+- (void)foregroundKeepCollapsedIfScrolled {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self foregroundKeepCollapsedIfScrolled]; });
+        return;
+    }
+    if (!self.enabled) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface]) {
+        [self diagLog:@"FG KC skipped landscape"];
+        return;
+    }
+    if (![self refreshTabBarController]) {
+        [self diagLog:@"FG KC no live tabs"];
+        return;
+    }
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !tabs.tabBar) {
+        [self diagLog:@"FG KC no tab bar"];
+        return;
+    }
+    // Do not hide under a presented sheet (Now Playing, Settings…).
+    if (tabs.presentedViewController) {
+        [self diagLog:@"FG KC skipped sheet=%@", CodaShortClassName([tabs.presentedViewController class])];
+        return;
+    }
+    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+    if (!scroll) {
+        [self diagLog:@"FG KC no scroll view sel=%ld", (long)tabs.selectedIndex];
+        return;
+    }
+    CGFloat offY = scroll.contentOffset.y;
+    // Native minimise hides after ~24pt of scroll down; hold only
+    // when clearly past it, so a return at the top never hides
+    // the bar.
+    if (offY <= 24.0) {
+        [self diagLog:@"FG KC skip offY=%.0f (near top)", offY];
+        return;
+    }
+    CodaSetTabBarHidden(tabs, YES);
+    self.scrollCollapseKeepHidden = YES;
+    self.scrollCollapseKeepHiddenPeakY = offY;
+    [self diagLog:@"FG KC hold offY=%.0f hid=%d", offY, (int)CodaIsTabBarHidden(tabs)];
 }
 
 /// Recursive _UITabButton collector for foregroundAutoTapCurrentTab.
@@ -3259,9 +3332,54 @@ static NSString *CodaShortClassName(Class cls) {
         return;
     }
     if (!self.enabled || !self.tabBarController) return;
-    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
-    // v10: portrait only — never re-assert .onScrollDown in landscape.
-    if (![self isPortraitInterface]) return;
+    // v1.30 keep-collapsed (method B): if the style changed away
+    // from scrollCollapse, or the interface rotated to landscape,
+    // while a hold was active, just drop the hold — the bar state
+    // itself is owned by applyCurrentStyle, which already shows it
+    // for Original / landscape and hides it for Safari, so touching
+    // it here could fight the new style.
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse] || ![self isPortraitInterface]) {
+        if (self.scrollCollapseKeepHidden) {
+            self.scrollCollapseKeepHidden = NO;
+            [self diagLog:@"FG KC release (style/orientation)"];
+        }
+        if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+        // v10: portrait only — never re-assert .onScrollDown in landscape.
+        return;
+    }
+    // v1.30 keep-collapsed release: while a hold is active, the
+    // native scroll observation is detached, so scrolling up
+    // cannot restore the bar on its own. Watch the offset here
+    // (1s heartbeat + every page appearance): restore the bar
+    // when the user scrolls back up — more than ~8pt up from the
+    // deepest point (the native minimise's own restore rule) or
+    // back near the top — and clear the hold. Scrolling down
+    // further just moves the peak. While still deep, re-assert
+    // the hold unconditionally: a SwiftUI re-render can put the
+    // bar back on screen behind the getter's back (v11), so a
+    // conditional hide can miss it. If no scroll view can be
+    // found while holding, restore instead — never hold the bar
+    // hidden when the offset cannot be judged.
+    if (self.scrollCollapseKeepHidden) {
+        UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+        if (!scroll) {
+            CodaSetTabBarHidden(self.tabBarController, NO);
+            self.scrollCollapseKeepHidden = NO;
+            [self diagLog:@"FG KC restore (no scroll view)"];
+        } else {
+            CGFloat offY = scroll.contentOffset.y;
+            if (offY > self.scrollCollapseKeepHiddenPeakY) {
+                self.scrollCollapseKeepHiddenPeakY = offY;
+            }
+            if (offY < 24.0 || offY < self.scrollCollapseKeepHiddenPeakY - 8.0) {
+                CodaSetTabBarHidden(self.tabBarController, NO);
+                self.scrollCollapseKeepHidden = NO;
+                [self diagLog:@"FG KC restore offY=%.0f peak=%.0f hid=%d", offY, self.scrollCollapseKeepHiddenPeakY, (int)CodaIsTabBarHidden(self.tabBarController)];
+            } else {
+                CodaSetTabBarHidden(self.tabBarController, YES);
+            }
+        }
+    }
     NSInteger current = CodaGetTabBarMinimizeBehavior(self.tabBarController);
     if (current != 2) {
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
