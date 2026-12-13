@@ -2134,6 +2134,16 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) CGFloat drawnLastOffset;
 @property (nonatomic, assign) NSInteger drawnLastSelected;
 @property (nonatomic, assign) CFAbsoluteTime drawnSuppressCollapseUntil;
+// Capsule-tap / tab-switch expand suppression (user requirement
+// 2026-12-14): the scroll already in motion when the user
+// expands must not re-collapse the bar. While suppressed,
+// scroll-down never collapses and the anchor tracks the
+// offset; only a FRESH drag (finger drags anew) clears it.
+// Momentum (isDragging NO, isDecelerating YES) never clears.
+@property (nonatomic, assign) BOOL drawnCollapseSuppressed;
+@property (nonatomic, assign) BOOL drawnSuppressSawDragEnd;
+@property (nonatomic, assign) CGFloat drawnSuppressArmOffset;
+@property (nonatomic, assign) BOOL drawnSuppressHoldLogged;
 @property (nonatomic, strong) CADisplayLink *drawnDisplayLink;
 @property (nonatomic, strong) CodaPassthroughView *drawnHost;
 @property (nonatomic, strong) UIVisualEffectView *drawnExpandedPlayer;
@@ -7592,10 +7602,13 @@ static void collectAccessibleElementsInView(UIView *view,
 ///   - navigation (scroll-view identity change) and foreground
 ///     return PRESERVE the state and re-anchor; a new page that
 ///     starts at its top does not expand a collapsed bar;
-///   - after a capsule-tap expand while scrolled down, a further
-///     scroll down past the threshold collapses again, scroll up
-///     leaves it expanded;
-///   - tab switch shows expanded and re-anchors.
+///   - after a capsule-tap expand, the scroll already in
+///     motion (momentum) must NOT re-collapse the bar; only a
+///     FRESH drag (finger drags anew) re-enables scroll-down
+///     collapse, measured from the anchor at drag-begin;
+///     scroll up leaves it expanded;
+///   - tab switch shows expanded and re-anchors (same
+///     fresh-drag suppression applies).
 /// Initial state derives from the offset only on fresh style
 /// entry. Collapse/expand is a spring-driven morph (progress
 /// 0=expanded, 1=collapsed) integrated on the display link, so
@@ -8679,6 +8692,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// FRESH STYLE ENTRY ONLY: navigation and foreground return
 /// preserve the state instead (user correction 2026-12-14).
 - (void)drawnDeriveStateFromOffsetWithTrigger:(NSString *)trigger {
+    self.drawnCollapseSuppressed = NO;
     CGFloat offset = 0;
     if (![self drawnCurrentOffset:&offset]) {
         [self drawnLogFailure:@"derive-no-scroll"];
@@ -8695,6 +8709,29 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         collapsed ? @"collapsed" : @"expanded", trigger, offset,
         (long)self.tabBarController.selectedIndex];
     [self drawnApplyCollapsedInstantly:collapsed];
+}
+
+/// Arm fresh-drag collapse suppression after a capsule-tap or
+/// tab-switch expand (user requirement 2026-12-14): while the
+/// page is still momentum-scrolling, tapping the capsule
+/// expands the bar but the ongoing scroll immediately
+/// collapsed it again. While suppressed, scroll-down never
+/// collapses and the anchor tracks the offset (no jump on
+/// clear); only a FRESH drag — a drag-begin after any drag
+/// already in progress at arm time has ended — clears it.
+/// Momentum (isDragging NO, isDecelerating YES) never clears.
+- (void)drawnArmCollapseSuppressionWithTrigger:(NSString *)trigger
+                                        scroll:(UIScrollView *)scroll
+                                        offset:(CGFloat)offset {
+    self.drawnCollapseSuppressed = YES;
+    // Multi-touch: if another finger is still dragging the
+    // page at tap time, that drag must end first; only the
+    // NEXT drag-begin is fresh.
+    self.drawnSuppressSawDragEnd = !(scroll && scroll.isDragging);
+    self.drawnSuppressArmOffset = offset;
+    self.drawnSuppressHoldLogged = NO;
+    [self diagLog:@"FG DRAWN suppress arm trigger=%@ dragging=%d offY=%.0f",
+        trigger, (int)(scroll && scroll.isDragging), offset];
 }
 
 /// Per-frame tick: morph spring, native-hide drift check,
@@ -8766,6 +8803,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         self.drawnSuppressCollapseUntil =
             CFAbsoluteTimeGetCurrent() + 0.6;
         [self drawnRefreshTabSelection];
+        [self drawnArmCollapseSuppressionWithTrigger:@"tab-switch"
+                                              scroll:scroll offset:offset];
         [self drawnSetCollapsed:NO animated:YES
                         trigger:@"tab-switch" offset:offset];
         return;
@@ -8804,8 +8843,41 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         return;
     }
 
-    // Expanded: anchor tracks the minimum offset since expand;
-    // collapse after scrolling down past the threshold from it.
+    // Expanded. Capsule-tap / tab-switch suppression first:
+    // the scroll already in motion at expand time must not
+    // re-collapse the bar. Drag state is polled every frame
+    // (also in the top zone, so a drag ending there is seen).
+    // Momentum (isDragging NO, isDecelerating YES) neither
+    // clears suppression nor collapses; only a fresh
+    // drag-begin — after any drag in progress at arm time has
+    // ended — clears it, re-anchoring at the clear offset so
+    // collapse is measured from the new drag, with no jump.
+    if (self.drawnCollapseSuppressed) {
+        BOOL dragging = scroll.isDragging;
+        if (!dragging) {
+            self.drawnSuppressSawDragEnd = YES;
+        } else if (self.drawnSuppressSawDragEnd) {
+            self.drawnCollapseSuppressed = NO;
+            self.drawnAnchorOffset = offset;
+            [self diagLog:@"FG DRAWN suppress clear fresh-drag offY=%.0f anchor=%.0f",
+                offset, self.drawnAnchorOffset];
+        }
+        if (self.drawnCollapseSuppressed) {
+            if (!self.drawnSuppressHoldLogged &&
+                offset - self.drawnSuppressArmOffset >
+                    kDrawnCollapseDistance) {
+                self.drawnSuppressHoldLogged = YES;
+                [self diagLog:@"FG DRAWN suppress hold offY=%.0f armOffY=%.0f dragging=%d decel=%d",
+                    offset, self.drawnSuppressArmOffset,
+                    (int)dragging, (int)scroll.isDecelerating];
+            }
+            self.drawnAnchorOffset = offset;
+            return;
+        }
+    }
+
+    // Anchor tracks the minimum offset since expand; collapse
+    // after scrolling down past the threshold from it.
     // Scrolling up only re-anchors — it never expands (already
     // expanded) and never collapses by itself.
     if (offset < self.drawnAnchorOffset) {
@@ -9070,6 +9142,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnMorphVelocity = 0.0;
     self.drawnMorphLastTimestamp = 0;
     self.drawnModalSuspended = NO;
+    self.drawnCollapseSuppressed = NO;
     self.drawnScrollView = nil;
     self.drawnPendingScrollView = nil;
     self.drawnPendingScrollKnown = NO;
@@ -9251,26 +9324,33 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 - (void)drawnNextTapped:(id)sender { [self drawnTransportTapped:2]; }
 
 /// Left collapsed capsule tap: expand, staying on the current
-/// tab. Anchor resets to the current offset, so a further
-/// scroll down past the threshold collapses again while scroll
-/// up leaves it expanded.
+/// tab. Fresh-drag suppression is armed so the scroll already
+/// in motion (momentum) cannot immediately re-collapse the
+/// bar; only when the finger drags anew may scroll-down
+/// collapse it again (user requirement 2026-12-14).
 - (void)drawnCapsuleTapped:(id)sender {
     if (![self drawnActionsAllowed]) return;
     CGFloat offset = self.drawnLastOffset;
-    [self drawnCurrentOffset:&offset];
+    UIScrollView *scroll = nil;
+    [self drawnResolveScrollView:&scroll offset:&offset
+                    forceCommit:YES changed:NULL stable:NULL];
     self.drawnAnchorOffset = offset;
     self.drawnLastOffset = offset;
     [self diagLog:@"FG DRAWN capsule-tap offY=%.0f sel=%ld", offset,
         (long)self.tabBarController.selectedIndex];
+    [self drawnArmCollapseSuppressionWithTrigger:@"capsule"
+                                          scroll:scroll offset:offset];
     [self drawnSetCollapsed:NO animated:YES trigger:@"capsule" offset:offset];
 }
 
 /// Drawn tab button: switch tab (property assignment, same
 /// mechanism as the Safari side buttons), show expanded, and
 /// re-anchor on the new tab. Reselect pops to root, like the
-/// Safari buttons. Collapse is suppressed briefly so the new
-/// tab's restored offset cannot instantly re-collapse it; after
-/// that, scroll down drives collapse as usual.
+/// Safari buttons. Collapse is suppressed (brief time window
+/// plus fresh-drag suppression, same as capsule tap) so the
+/// new tab's restored offset or any scroll already in motion
+/// cannot instantly re-collapse it; a fresh drag re-enables
+/// scroll-down collapse as usual.
 - (void)drawnTabButtonTapped:(UIButton *)sender {
     if (![self drawnActionsAllowed]) return;
     NSInteger index = sender.tag - 2000;
@@ -9290,11 +9370,15 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnLastSelected = index;
     self.drawnScrollView = nil;
     CGFloat offset = 0;
-    [self drawnCurrentOffset:&offset];
+    UIScrollView *scroll = nil;
+    [self drawnResolveScrollView:&scroll offset:&offset
+                    forceCommit:YES changed:NULL stable:NULL];
     self.drawnAnchorOffset = offset;
     self.drawnLastOffset = offset;
     self.drawnSuppressCollapseUntil = CFAbsoluteTimeGetCurrent() + 0.6;
     [self drawnRefreshTabSelection];
+    [self drawnArmCollapseSuppressionWithTrigger:@"tab-switch"
+                                          scroll:scroll offset:offset];
     [self drawnSetCollapsed:NO animated:YES
                     trigger:@"tab-switch" offset:offset];
 }
