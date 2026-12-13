@@ -7618,7 +7618,10 @@ static void collectAccessibleElementsInView(UIView *view,
 /// where the native bar is already hidden. Measured native on
 /// the owner's 420x912 phone: expanded accessory 378x48@21,773,
 /// item platter 378x62@21,829, collapsed capsule 48x48@21,836,
-/// collapsed pill 302x48@90,836.
+/// collapsed pill 302x48@90,836 native; drawn pill uses a
+/// tighter 12pt capsule gap (user feedback 2026-12-14: the
+/// native 21pt separation looked too split / not harmonious),
+/// so on her phone it is 311x48@81,836, right margin kept.
 - (void)drawnCacheGeometryWithTabs:(UITabBarController *)tabs
                             window:(UIWindow *)window {
     CGSize winSize = window.bounds.size;
@@ -7688,10 +7691,13 @@ static void collectAccessibleElementsInView(UIView *view,
         }
     }
 
-    // Compact pill: right of the capsule, 21pt gap, 28pt right
-    // margin (measured). Non-overlap guard: only ever shrink or
-    // shift the pill, never the capsule.
-    CGFloat pillX = CGRectGetMaxX(capsuleFrame) + 21.0;
+    // Compact pill: right of the capsule, 12pt gap (tightened
+    // from the measured native 21pt at the user's direction
+    // 2026-12-14; Safari style's 13pt gaps are the approved
+    // reference), 28pt right margin (measured). The pill
+    // shifts left and widens; non-overlap guard unchanged:
+    // only ever shrink or shift the pill, never the capsule.
+    CGFloat pillX = CGRectGetMaxX(capsuleFrame) + 12.0;
     CGRect pillFrame = CGRectMake(pillX, CGRectGetMinY(capsuleFrame),
                                   W - pillX - 28.0, capsuleFrame.size.height);
     if (CGRectGetMinX(pillFrame) < CGRectGetMaxX(capsuleFrame) + 8.0) {
@@ -7891,11 +7897,16 @@ static void collectAccessibleElementsInView(UIView *view,
 /// Tab icon: the app's own tab-bar item image first (Coda's
 /// original artwork, same approach as the Safari side buttons),
 /// SF Symbol fallback per tab. Source is logged once at build.
+/// Always template rendering (user screenshot 2026-12-14: the
+/// capsule house icon rendered blue because the native image
+/// kept its own colours and ignored tintColor); the caller
+/// tints selected Coda red / unselected grey, like native.
 - (UIImage *)drawnTabIconAtIndex:(NSInteger)index source:(NSString **)outSource {
     UIImage *native = [self tabBarItemImageAtIndex:index];
     if (native) {
         if (outSource) *outSource = @"native";
-        return native;
+        return [native imageWithRenderingMode:
+                    UIImageRenderingModeAlwaysTemplate];
     }
     NSArray<NSString *> *fallbacks = @[@"house", @"compass", @"music.note"];
     NSString *name = (index >= 0 && index < (NSInteger)fallbacks.count)
@@ -7905,7 +7916,8 @@ static void collectAccessibleElementsInView(UIView *view,
         [UIImageSymbolConfiguration configurationWithPointSize:20.0
                                                         weight:UIImageSymbolWeightSemibold];
     if (outSource) *outSource = name;
-    return [fallback imageByApplyingSymbolConfiguration:config];
+    return [[fallback imageByApplyingSymbolConfiguration:config]
+        imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
 /// Build the whole drawn bar once (host + expanded player + tab
@@ -8046,21 +8058,26 @@ static void collectAccessibleElementsInView(UIView *view,
         CGRectMake((capW - 27.0) / 2.0, (capH - 27.0) / 2.0, 27.0, 27.0);
 }
 
-/// Selected-tab highlight + capsule icon. Selected is the accent
-/// (Coda red via the window tint), unselected grey. Icons are
-/// re-read from the native tab bar so a late-appearing item image
-/// replaces the fallback.
+/// Selected-tab highlight + capsule icon. Selected is Coda red
+/// (Theme.accent #EC4949 from the official source — NOT the
+/// window tint, which rendered the capsule icon blue on device
+/// 2026-12-14; the global accentColor is left alone so Safari
+/// style is unchanged), unselected grey. Icons are re-read via
+/// drawnTabIconAtIndex (template rendering) so a late-appearing
+/// native item image replaces the fallback without losing the
+/// tint.
 - (void)drawnRefreshTabSelection {
     UITabBarController *tabs = self.tabBarController;
     if (!tabs || !self.drawnHost) return;
     NSInteger selected = tabs.selectedIndex;
-    UIColor *accent = [self accentColor];
+    UIColor *accent = [UIColor colorWithRed:0.925 green:0.286
+                                       blue:0.286 alpha:1.0];
     UIColor *grey = [UIColor secondaryLabelColor];
     for (NSInteger i = 0; i < (NSInteger)self.drawnTabButtons.count; i++) {
         BOOL isSelected = (i == selected);
         UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
-        UIImage *native = [self tabBarItemImageAtIndex:i];
-        if (native && icon.image != native) icon.image = native;
+        UIImage *tabIcon = [self drawnTabIconAtIndex:i source:NULL];
+        if (tabIcon) icon.image = tabIcon;
         icon.tintColor = isSelected ? accent : grey;
         self.drawnTabLabels[(NSUInteger)i].textColor = isSelected ? accent : grey;
     }
