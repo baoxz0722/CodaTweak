@@ -1748,6 +1748,40 @@ static NSInteger CodaGetTabBarMinimizeBehavior(UITabBarController *tabs) {
     return -1;
 }
 
+/// iOS 26 designated observed scroll view (rank 1 — the
+/// scroll-collapse foreground fix). The observation link is the
+/// DESIGNATED content scroll view, not the minimise property and
+/// not the selection: UIViewController.tabBarObservedScrollView is
+/// the scroll view the tab bar controller observes for minimise
+/// behaviour, and setContentScrollView:forEdge: designates it.
+/// The physical tap works because it makes SwiftUI re-designate
+/// the tab's content scroll view; the plugin re-designates it
+/// directly, on the current tab, with no tap and no tab switch.
+/// Both are invoked at runtime via objc_msgSend after a
+/// respondsToSelector: check (the dylib is built against an older
+/// SDK with no symbol for tabBarObservedScrollView); on iOS < 26
+/// the getter does not exist and the read returns nil.
+typedef id (*GetTabBarObservedScrollViewFn)(id, SEL);
+typedef void (*SetContentScrollViewForEdgeFn)(id, SEL, id, NSUInteger);
+
+static UIScrollView *CodaGetTabBarObservedScrollView(UIViewController *vc) {
+    SEL sel = NSSelectorFromString(@"tabBarObservedScrollView");
+    if (sel && [vc respondsToSelector:sel]) {
+        id v = ((GetTabBarObservedScrollViewFn)objc_msgSend)(vc, sel);
+        return [v isKindOfClass:[UIScrollView class]] ? (UIScrollView *)v : nil;
+    }
+    return nil;
+}
+
+static BOOL CodaSetContentScrollViewForBottomEdge(UIViewController *vc, UIScrollView *scroll) {
+    SEL sel = NSSelectorFromString(@"setContentScrollView:forEdge:");
+    if (sel && [vc respondsToSelector:sel]) {
+        ((SetContentScrollViewForEdgeFn)objc_msgSend)(vc, sel, scroll, (NSUInteger)NSDirectionalRectEdgeBottom);
+        return YES;
+    }
+    return NO;
+}
+
 static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     SEL sel = NSSelectorFromString(@"isTabBarHidden");
     if (sel && [tabs respondsToSelector:sel]) {
@@ -2163,6 +2197,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)traceShowNowPlayingTick;
 - (void)traceRunSymbolScanOnce;
 - (void)foregroundAutoTapCurrentTab;
+- (void)foregroundRedesignateScrollViewForScrollCollapse;
 - (void)collectTabButtonsInView:(UIView *)view into:(NSMutableArray<UIControl *> *)out remaining:(NSInteger *)remaining;
 - (BOOL)isPortraitInterface;
 - (void)diagLogBottomZoneDump;
@@ -2215,7 +2250,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.29";
+    self.title = @"CodaTweak v1.30";
     return self;
 }
 
@@ -2707,18 +2742,106 @@ static NSString *CodaShortClassName(Class cls) {
         if (CFAbsoluteTimeGetCurrent() - strongSelf.lastForegroundReturnTime < 1.0) return;
         strongSelf.lastForegroundReturnTime = CFAbsoluteTimeGetCurrent();
         [strongSelf diagLog:@"FG notification received"];
-        // v1.26 (thirteenth pass): tap the currently selected tab
-        // button once, 0.4s after the return, so the UI is back
-        // before the tap. The 1s dedupe above guarantees one
-        // schedule per return. The tap itself is guarded inside
-        // foregroundAutoTapCurrentTab (scroll-collapse + portrait
-        // only; other styles never fire).
+        // v1.30-scroll-redesignate (rank 1): re-designate the
+        // selected tab's main scroll view as the observed content
+        // scroll view for the bottom edge, 0.4s after the return,
+        // so the UI is back before the call. Runs before the
+        // auto-tap (kept as-is); the auto-tap itself is guarded
+        // inside foregroundAutoTapCurrentTab (scroll-collapse +
+        // portrait only; other styles never fire).
         __weak typeof(strongSelf) weakTap = strongSelf;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             __strong typeof(weakTap) strongTap = weakTap;
+            if (strongTap) [strongTap foregroundRedesignateScrollViewForScrollCollapse];
             if (strongTap) [strongTap foregroundAutoTapCurrentTab];
         });
     }];
+}
+
+/// v1.30-scroll-redesignate (rank 1 — the scroll-collapse
+/// foreground fix): after a background return, re-designate the
+/// selected tab's main scroll view as the observed content scroll
+/// view for the bottom edge, on the SELECTED view controller.
+/// The observation link is the DESIGNATED scroll view, not the
+/// minimise property (rounds 1 and direct proved re-applying it
+/// never re-installs the observation) and not the selection
+/// (rounds 2 and 3 proved even a SwiftUI-registered selection
+/// change does not re-attach it). The physical tap works because
+/// it makes SwiftUI re-designate the tab's content scroll view;
+/// this does the same designation directly, on the current tab,
+/// with no tap and no tab switch — the Flutter uikit_tab_bar
+/// package calls setContentScrollView(proxy, for: .bottom) on the
+/// tab's content view controller in viewWillAppear for exactly
+/// this purpose ("UIKit re-attaches a scroll view's pan recognizer
+/// to it at that point"). No tab switch, no delegate call, no
+/// appearance force, no minimise-property toggle, no manual hide.
+/// Only in scroll-collapse style and portrait; nothing happens
+/// while a sheet (Now Playing, Settings…) is presented.
+/// Risk, stated plainly: SwiftUI OWNS the content-scroll-view
+/// association for its TabView, so it might overwrite the
+/// designation later (e.g. on the next graph update) — but
+/// SwiftUI has LOST the association (that is the bug), so
+/// re-setting it should stick until SwiftUI next re-evaluates,
+/// and if SwiftUI does re-evaluate and re-set it to the same
+/// scroll view, that is also fine. The device test will reveal
+/// it. The exact VC target is a genuine open detail (selected VC
+/// first per the Flutter package; the tab bar controller is the
+/// fallback for a later build if this one fails) — so the log
+/// reads tabBarObservedScrollView on BOTH, before and after.
+- (void)foregroundRedesignateScrollViewForScrollCollapse {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self foregroundRedesignateScrollViewForScrollCollapse]; });
+        return;
+    }
+    if (!self.enabled) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface]) {
+        [self diagLog:@"FG REDESIG skipped landscape"];
+        return;
+    }
+    if (![self refreshTabBarController]) {
+        [self diagLog:@"FG REDESIG no live tabs"];
+        return;
+    }
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !tabs.tabBar) {
+        [self diagLog:@"FG REDESIG no tab bar"];
+        return;
+    }
+    // Do not touch anything while a sheet (Now Playing, Settings…) is presented.
+    if (tabs.presentedViewController) {
+        [self diagLog:@"FG REDESIG skipped sheet=%@", CodaShortClassName([tabs.presentedViewController class])];
+        return;
+    }
+    UIViewController *selected = tabs.selectedViewController;
+    if (!selected) {
+        [self diagLog:@"FG REDESIG no selected VC"];
+        return;
+    }
+    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+    if (!scroll) {
+        [self diagLog:@"FG REDESIG no scroll sel=%ld %@", (long)tabs.selectedIndex, CodaShortClassName([selected class])];
+        return;
+    }
+    SEL obsSel = NSSelectorFromString(@"tabBarObservedScrollView");
+    BOOL selVCResponds = obsSel && [selected respondsToSelector:obsSel];
+    BOOL tabsResponds = obsSel && [tabs respondsToSelector:obsSel];
+    UIScrollView *obsBefore = CodaGetTabBarObservedScrollView(selected);
+    UIScrollView *tabsObsBefore = CodaGetTabBarObservedScrollView(tabs);
+    BOOL called = NO;
+    @try {
+        called = CodaSetContentScrollViewForBottomEdge(selected, scroll);
+    } @catch (NSException *e) {
+        [self diagLog:@"FG REDESIG failed sel=%ld %@ %@", (long)tabs.selectedIndex, CodaShortClassName([selected class]), e.reason ?: @"?"];
+        return;
+    }
+    UIScrollView *obsAfter = CodaGetTabBarObservedScrollView(selected);
+    UIScrollView *tabsObsAfter = CodaGetTabBarObservedScrollView(tabs);
+    NSInteger getter = CodaGetTabBarMinimizeBehavior(tabs);
+    [self diagLog:@"FG REDESIG sel=%ld selVC=%@ scroll=%p obsBefore=%p obsAfter=%p tabsObsBefore=%p tabsObsAfter=%p called=%d getter=%ld",
+        (long)tabs.selectedIndex, CodaShortClassName([selected class]), scroll, obsBefore, obsAfter, tabsObsBefore, tabsObsAfter, (int)called, (long)getter];
+    if (!selVCResponds) [self diagLog:@"FG REDESIG selVC has no tabBarObservedScrollView"];
+    if (!tabsResponds) [self diagLog:@"FG REDESIG tabs has no tabBarObservedScrollView"];
 }
 
 /// v1.26 (thirteenth pass): after a background return, tap the
