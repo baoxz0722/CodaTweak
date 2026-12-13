@@ -2435,9 +2435,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     cell.selectedBackgroundView = selected;
     cell.backgroundColor = [UIColor clearColor];
     cell.contentView.backgroundColor = [UIColor clearColor];
-    cell.separatorInset = (indexPath.row == rows - 1)
-        ? UIEdgeInsetsMake(0, 10000, 0, 0)
-        : UIEdgeInsetsMake(0, 20, 0, 20);
+    // NOTE: do not hide the last row's separator with a huge
+    // left separatorInset (e.g. 10000): on current iOS the
+    // default cell layout also offsets textLabel by that
+    // inset, pushing centred titles （复制到剪贴板 / 检查更新）
+    // offscreen and leaving blank rows. Inset-grouped style
+    // already omits the separator below a section's last row.
+    cell.separatorInset = UIEdgeInsetsMake(0, 20, 0, 20);
     cell.layoutMargins = UIEdgeInsetsMake(0, 20, 0, 20);
     cell.preservesSuperviewLayoutMargins = NO;
 }
