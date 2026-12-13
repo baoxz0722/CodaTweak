@@ -7868,12 +7868,15 @@ static void collectAccessibleElementsInView(UIView *view,
 
     UIButton *play = [UIButton buttonWithType:UIButtonTypeSystem];
     play.translatesAutoresizingMaskIntoConstraints = NO;
-    // Native-sized transport glyphs (comparison screenshots
-    // 2026-12-14): play/pause ~19pt, prev/next ~17pt. The 36pt
-    // button frames stay as tap targets; only glyphs shrink.
+    // Native transport glyphs measured at 3x (2026-12-14):
+    // prev/next 28.3x15.7pt, pause 12.3x17pt, play 15.3x17.3pt
+    // — Coda's own controlIconSize 20 at REGULAR weight
+    // (GlassTabBar.swift). Our semibold 17/19pt rendered
+    // 30.2x17 / 15.3x20.3pt, visibly bigger and bolder. All
+    // three use 20pt regular; 36pt frames stay as tap targets.
     UIImageSymbolConfiguration *playConfig =
-        [UIImageSymbolConfiguration configurationWithPointSize:19.0
-                                                        weight:UIImageSymbolWeightSemibold];
+        [UIImageSymbolConfiguration configurationWithPointSize:20.0
+                                                        weight:UIImageSymbolWeightRegular];
     [play setImage:[[UIImage systemImageNamed:@"play.fill"]
                         imageByApplyingSymbolConfiguration:playConfig]
           forState:UIControlStateNormal];
@@ -7892,8 +7895,8 @@ static void collectAccessibleElementsInView(UIView *view,
         prev.translatesAutoresizingMaskIntoConstraints = NO;
         prev.clipsToBounds = YES;
         UIImageSymbolConfiguration *transportConfig =
-            [UIImageSymbolConfiguration configurationWithPointSize:17.0
-                                                            weight:UIImageSymbolWeightSemibold];
+            [UIImageSymbolConfiguration configurationWithPointSize:20.0
+                                                            weight:UIImageSymbolWeightRegular];
         [prev setImage:[[UIImage systemImageNamed:@"backward.fill"]
                             imageByApplyingSymbolConfiguration:transportConfig]
               forState:UIControlStateNormal];
@@ -7932,34 +7935,34 @@ static void collectAccessibleElementsInView(UIView *view,
         [play.heightAnchor constraintEqualToConstant:36],
     ]];
     if (withPrevNext) {
-        // Native grouping (screenshots 2026-12-14): the whole
-        // prev/play/next group sits ~10pt further left than a
-        // flush-right layout (native right-edge inset), with
-        // tighter glyphs. The morph animates these three
-        // constraints: prev/next widths 36->0 and the trailing
-        // inset -10->0, so the play button lands exactly where
-        // the compact pill's play button sits.
+        // Native grouping measured at 3x (2026-12-14): button
+        // centres 46pt apart (36pt frames, 10pt HStack spacing
+        // in Coda's GlassTabBar), next glyph right edge 15pt
+        // from the glass edge. Content inset is 8, so the
+        // trailing constant is -4. The morph animates widths
+        // 36->0 and trailing/texts constants so play and texts
+        // land exactly on the compact pill layout.
         NSLayoutConstraint *prevWidth =
             [prev.widthAnchor constraintEqualToConstant:36];
         NSLayoutConstraint *nextWidth =
             [next.widthAnchor constraintEqualToConstant:36];
         NSLayoutConstraint *nextTrailing =
             [next.trailingAnchor constraintEqualToAnchor:content.trailingAnchor
-                                                constant:-10];
+                                                constant:-4];
         NSLayoutConstraint *textsTrailing =
             [texts.trailingAnchor constraintEqualToAnchor:prev.leadingAnchor
-                                                constant:-4];
+                                                constant:-10];
         self.drawnPrevWidthConstraint = prevWidth;
         self.drawnNextWidthConstraint = nextWidth;
         self.drawnNextTrailingConstraint = nextTrailing;
         self.drawnTextsTrailingConstraint = textsTrailing;
         [constraints addObjectsFromArray:@[
             textsTrailing,
-            [prev.trailingAnchor constraintEqualToAnchor:play.leadingAnchor constant:-2],
+            [prev.trailingAnchor constraintEqualToAnchor:play.leadingAnchor constant:-10],
             [prev.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
             prevWidth,
             [prev.heightAnchor constraintEqualToConstant:36],
-            [play.trailingAnchor constraintEqualToAnchor:next.leadingAnchor constant:-2],
+            [play.trailingAnchor constraintEqualToAnchor:next.leadingAnchor constant:-10],
             nextTrailing,
             [next.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
             nextWidth,
@@ -8512,14 +8515,14 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnNextWidthConstraint.constant = 36.0 * widthFactor;
     // Land EXACTLY on the pill layout at pc=1 (play right
     // edge flush, texts 8pt from play) so the endpoint swap
-    // has no 2pt jump: next trailing -10 -> +2 compensates
-    // the two 2pt transport spacings at zero width, and the
-    // texts trailing -4 -> -6 completes the 8pt gap.
+    // has no jump: next trailing -4 -> -20 compensates the
+    // two 10pt transport spacings at zero width, and texts
+    // trailing -10 -> +2 completes the 8pt pill gap.
     CGFloat transportLayout = CodaDrawnSmoothStep(0.08, 0.88, pc);
     self.drawnNextTrailingConstraint.constant =
-        CodaDrawnLerp(-10.0, 2.0, transportLayout);
+        CodaDrawnLerp(-4.0, -20.0, transportLayout);
     self.drawnTextsTrailingConstraint.constant =
-        CodaDrawnLerp(-4.0, -6.0, transportLayout);
+        CodaDrawnLerp(-10.0, 2.0, transportLayout);
     [self.drawnExpandedPlayer layoutIfNeeded];
 
     // Tab internals converge on the capsule centre in SCREEN
@@ -9384,8 +9387,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 - (void)drawnSetPlayButtonsPlaying:(BOOL)playing {
     NSString *symbol = playing ? @"pause.fill" : @"play.fill";
     UIImageSymbolConfiguration *config =
-        [UIImageSymbolConfiguration configurationWithPointSize:19.0
-                                                        weight:UIImageSymbolWeightSemibold];
+        [UIImageSymbolConfiguration configurationWithPointSize:20.0
+                                                        weight:UIImageSymbolWeightRegular];
     UIImage *image = [[UIImage systemImageNamed:symbol]
         imageByApplyingSymbolConfiguration:config];
     [self.drawnExpandedPlayButton setImage:image
