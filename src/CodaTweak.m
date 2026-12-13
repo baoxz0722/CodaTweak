@@ -2163,6 +2163,9 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)traceShowNowPlayingTick;
 - (void)traceRunSymbolScanOnce;
 - (void)foregroundAutoTapCurrentTab;
+// v1.30-scroll-appear (rank 2): force the appearance cycle on the
+// selected view controller after a foreground return.
+- (void)foregroundForceAppearanceForScrollCollapse;
 - (void)collectTabButtonsInView:(UIView *)view into:(NSMutableArray<UIControl *> *)out remaining:(NSInteger *)remaining;
 - (BOOL)isPortraitInterface;
 - (void)diagLogBottomZoneDump;
@@ -2215,7 +2218,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.29";
+    self.title = @"CodaTweak v1.30";
     return self;
 }
 
@@ -2716,6 +2719,11 @@ static NSString *CodaShortClassName(Class cls) {
         __weak typeof(strongSelf) weakTap = strongSelf;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             __strong typeof(weakTap) strongTap = weakTap;
+            // v1.30-scroll-appear (rank 2): force the appearance
+            // cycle on the selected tab first (the fix this build
+            // tests); the auto-tap below is unchanged (v1.29
+            // behaviour, still a no-op fallback on device).
+            if (strongTap) [strongTap foregroundForceAppearanceForScrollCollapse];
             if (strongTap) [strongTap foregroundAutoTapCurrentTab];
         });
     }];
@@ -2803,6 +2811,89 @@ static NSString *CodaShortClassName(Class cls) {
         }
     } @catch (NSException *e) {
         [self diagLog:@"FG auto-tap failed sel=%ld %@", (long)sel, e.reason ?: @"?"];
+    }
+}
+
+/// v1.30-scroll-appear (rank 2): after a background return, force
+/// the appearance cycle on the SELECTED view controller only —
+/// [selected beginAppearanceTransition:YES animated:NO];
+/// [selected endAppearanceTransition];
+/// No tab switch, no flash, no manual hide. The diagnostic log
+/// decided this route: the tab-bar delegate exists but does NOT
+/// respond to the delegate selection callback (responds=0,
+/// items=3), so the delegate-driven bounce (rank 1) is closed —
+/// calling it would crash — and the appearance cycle does NOT run
+/// on a foreground return (no viewDidAppear line for the selected
+/// tab between the FG notification and Settings opening), so
+/// forcing it is the only flash-free route left.
+/// Rationale: background→foreground fires no viewWillAppear /
+/// viewDidAppear on already-visible view controllers (appearance
+/// callbacks are tied to hierarchy transitions, not app state),
+/// while the minimise machinery's scroll observation is most
+/// plausibly re-established when SwiftUI's onAppear for the tab's
+/// content runs — the hosting controller forwards appearance to
+/// SwiftUI, so this call also triggers that. The scroll pointer
+/// and selected view controller are identical across the return
+/// (diag log: scroll=0x10bc74000 offY=514 both sides), so the
+/// objects are stable and the link itself is broken; the force is
+/// aimed at re-establishing the link, not at moving any object.
+/// Weakened, not killed, by round 2: the synchronous bounce
+/// already ran full appearance cycles for both tabs and failed —
+/// but those happened inside a coalesced selection change, before
+/// SwiftUI's graph could run, whereas this is a clean forced
+/// appearance on the already-selected tab with no selection
+/// change at all, a distinct event. If this fails, the next
+/// variable is the dwell (rank 3 settling-time bounce), not a
+/// new path.
+/// Risk, stated plainly: forcing appearance can trigger side
+/// effects — any viewDidAppear/onAppear work Coda does (content
+/// refresh, timer start, analytics) runs an extra time on every
+/// foreground return. For SwiftUI-hosted tabs the risk is low
+/// but not zero. The swizzled viewDidAppear also runs the usual
+/// per-appearance work (refreshSettingsEntryButton,
+/// maintainScrollCollapse, refreshBarVisibility, …) — the same
+/// code any normal page appearance runs.
+/// Guards mirror the auto-tap: scroll-collapse + portrait only,
+/// nothing while a sheet (Now Playing, Settings…) is presented.
+- (void)foregroundForceAppearanceForScrollCollapse {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self foregroundForceAppearanceForScrollCollapse]; });
+        return;
+    }
+    if (!self.enabled) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface]) {
+        [self diagLog:@"FG APPEAR skipped landscape"];
+        return;
+    }
+    if (![self refreshTabBarController]) {
+        [self diagLog:@"FG APPEAR no live tabs"];
+        return;
+    }
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs) {
+        [self diagLog:@"FG APPEAR no tabs"];
+        return;
+    }
+    // Do not force appearance under a presented sheet (Now Playing,
+    // Settings…) — same guard as the auto-tap.
+    if (tabs.presentedViewController) {
+        [self diagLog:@"FG APPEAR skipped sheet=%@", CodaShortClassName([tabs.presentedViewController class])];
+        return;
+    }
+    UIViewController *selected = tabs.selectedViewController;
+    if (!selected) {
+        [self diagLog:@"FG APPEAR no selected VC"];
+        return;
+    }
+    NSInteger sel = tabs.selectedIndex;
+    NSInteger getter = CodaGetTabBarMinimizeBehavior(tabs);
+    [self diagLog:@"FG APPEAR force sel=%ld selVC=%@ getter=%ld", (long)sel, CodaShortClassName([selected class]), (long)getter];
+    @try {
+        [selected beginAppearanceTransition:YES animated:NO];
+        [selected endAppearanceTransition];
+    } @catch (NSException *e) {
+        [self diagLog:@"FG APPEAR failed sel=%ld %@ %@", (long)sel, CodaShortClassName([selected class]), e.reason ?: @"?"];
     }
 }
 
@@ -7463,6 +7554,21 @@ static void collectAccessibleElementsInView(UIView *view,
     // After the exchange, this selector holds the ORIGINAL
     // implementation — this call is NOT recursion at runtime.
     [self codaTweak_viewDidAppear:animated];
+    // v1.30-scroll-appear: does viewDidAppear fire for a page on a
+    // foreground return — including the appearance this build
+    // forces? Logged only inside the 10s window after a return,
+    // so normal navigation stays quiet. A line for the selected
+    // tab shortly after the FG APPEAR line proves the forced
+    // appearance fired. Same format as the v1.30-scrolldiag build
+    // so the two logs compare directly.
+    {
+        CodaTweakManager *manager = [CodaTweakManager sharedManager];
+        if (manager.lastForegroundReturnTime > 0 &&
+            (CFAbsoluteTimeGetCurrent() - manager.lastForegroundReturnTime) <= 10.0) {
+            [manager diagLog:@"FG DIAG viewDidAppear %@ animated=%d",
+                CodaShortClassName([self class]), (int)animated];
+        }
+    }
     [[CodaTweakManager sharedManager] refreshSettingsEntryButton];
     // v8: every page appearance also re-asserts scrollCollapse
     // (the new page's render can reset the minimize behaviour).
