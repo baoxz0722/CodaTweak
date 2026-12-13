@@ -2215,7 +2215,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.29";
+    self.title = @"CodaTweak v1.30";
     return self;
 }
 
@@ -3320,17 +3320,34 @@ static NSString *CodaShortClassName(Class cls) {
     }
     [self applyCurrentStyle];
     if (portrait && !wasPortrait) {
-        // Re-apply once SwiftUI has finished re-laying out after
-        // the rotation (the immediate apply can run mid-layout
-        // with stale frames); the 1s heartbeat would catch it
-        // anyway, but this makes the bar correct within half a
-        // second of rotating back.
+        // v1.30 flash fix: the immediate apply above can run while
+        // SwiftUI is still re-laying out the portrait accessory
+        // (a new view, or transient frames that fail the locator's
+        // geometry/content checks), so hideAccessory finds nothing
+        // and the native bar appears at alpha 1 until the next
+        // re-apply — the flash after rotating back to portrait.
+        // Re-apply the Safari guard in a short burst so a rebuilt
+        // accessory is caught within ~0.1s of appearing instead of
+        // up to 0.5s later; maintainSafariBar is idempotent and
+        // portrait-gated, so a stale tick (rotated away again) is
+        // a harmless no-op. The 0.5s tick is the original safety
+        // net, retained.
         __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (strongSelf) [strongSelf maintainSafariBar];
-        });
+        const NSTimeInterval burstDelays[] = {0.1, 0.2, 0.35, 0.5};
+        for (int i = 0; i < 4; i++) {
+            NSTimeInterval d = burstDelays[i];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf diagLog:@"ROTFLASH burst t=%.2f acc=%@ accWin=%d tabHidden=%d",
+                    d,
+                    strongSelf.accessoryView ? NSStringFromClass([strongSelf.accessoryView class]) : @"nil",
+                    strongSelf.accessoryView.window ? 1 : 0,
+                    CodaIsTabBarHidden(strongSelf.tabBarController) ? 1 : 0];
+                [strongSelf maintainSafariBar];
+            });
+        }
     }
 }
 
@@ -3506,7 +3523,11 @@ static NSString *CodaShortClassName(Class cls) {
     if (!tabs) return;
 
     // 1. Hide the native tab bar (iOS 26 public API, runtime lookup).
-    if (!CodaIsTabBarHidden(tabs)) CodaSetTabBarHidden(tabs, YES);
+    // v1.30 flash fix: hide UNCONDITIONALLY, like maintainSafariBar
+    // (v11) — the getter can report YES while SwiftUI has
+    // re-rendered the bar back in during a rotation, so a
+    // conditional hide can miss it and the native bar flashes.
+    CodaSetTabBarHidden(tabs, YES);
 
     // 2. Position the mini-player bottom accessory at the
     // capsule (fix #17; on cold start the capsule does not exist
