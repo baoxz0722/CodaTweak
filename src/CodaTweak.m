@@ -2022,6 +2022,23 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) CFAbsoluteTime diagStartTime;
 @property (nonatomic, assign) CFAbsoluteTime lastForegroundReturnTime;
 @property (nonatomic, assign) BOOL foregroundObserverInstalled;
+// v1.30-scroll-direct: late gated re-apply of the minimise
+// behaviour after a foreground return (direct reconnection — no
+// tab tap, no appearance force, no manual hide). State is per
+// foreground return, reset when a new return is seen:
+// scrollDirectSeenReturnTime is the return the settle state
+// belongs to; scrollDirectDoneReturnTime is the return the toggle
+// already fired for; the rest track the selected tab's main
+// scroll view geometry across heartbeat ticks.
+@property (nonatomic, assign) CFAbsoluteTime scrollDirectSeenReturnTime;
+@property (nonatomic, assign) CFAbsoluteTime scrollDirectDoneReturnTime;
+@property (nonatomic, assign) NSInteger scrollDirectStableCount;
+@property (nonatomic, assign) NSUInteger scrollDirectLastScrollAddress;
+@property (nonatomic, assign) CGSize scrollDirectLastFrameSize;
+@property (nonatomic, assign) CGSize scrollDirectLastContentSize;
+@property (nonatomic, assign) BOOL scrollDirectWaiting;
+@property (nonatomic, assign) BOOL scrollDirectGuardLogged;
+@property (nonatomic, assign) BOOL scrollDirectNoScrollLogged;
 @property (nonatomic, assign) NSInteger lastDiagSelectedIndex;
 @property (nonatomic, assign) NSInteger lastDiagGetter;
 @property (nonatomic, assign) NSUInteger lastDiagTabsAddress;
@@ -2171,6 +2188,7 @@ static NSString *CodaShortClassName(Class cls) {
     logged:(NSInteger *)logged walked:(NSInteger *)walked;
 - (void)diagLogAccessorySearchAcrossWindows;
 - (void)diagLogScrollHeartbeat;
+- (void)foregroundDirectReconnectTick;
 - (void)installForegroundObserver;
 - (UIScrollView *)mainScrollViewForSelectedTab;
 - (UIScrollView *)mainScrollViewInView:(UIView *)view remaining:(NSInteger *)remaining;
@@ -2215,7 +2233,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.29";
+    self.title = @"CodaTweak v1.30";
     return self;
 }
 
@@ -3266,6 +3284,140 @@ static NSString *CodaShortClassName(Class cls) {
     if (current != 2) {
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
     }
+}
+
+/// Direct reconnection (v1.30-scroll-direct): re-apply the minimise
+/// behaviour LATE and GATED on the hosting layer settling. Round 1
+/// toggled 2→1→2 at ~0.4s after the foreground notification and
+/// failed — if SwiftUI re-hosts the TabView on return, that
+/// re-hosting may complete AFTER the early toggle, so the toggle
+/// re-attached nothing. This runs on the 1s heartbeat instead and
+/// waits until the selected tab's main scroll view has the same
+/// pointer, frame size and contentSize on TWO consecutive ticks
+/// (the hosting layer has stopped shifting), then toggles 2→1→2
+/// with the same 0.15s gap as round 1 (separate runloop passes, so
+/// the two setter calls cannot coalesce). One toggle per return;
+/// no tab switch, no delegate call, no appearance force, no manual
+/// hide — the only thing that changes is the minimise-behaviour
+/// property itself, re-applied after the settle. Scroll-collapse +
+/// portrait only, no sheet presented. The user redirected the
+/// approach to this (2026-12-13 ~19:32): no simulated bottom-tab
+/// taps, focus only on reconnecting the link, so returning from
+/// background lets her scroll to collapse directly.
+- (void)foregroundDirectReconnectTick {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self foregroundDirectReconnectTick]; });
+        return;
+    }
+    if (!self.enabled) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface]) return;
+    // Only inside the 10s window after a foreground return — the
+    // same window the heartbeat logs every tick for.
+    if (self.lastForegroundReturnTime <= 0 ||
+        (CFAbsoluteTimeGetCurrent() - self.lastForegroundReturnTime) > 10.0) {
+        // Window expired while waiting: say so once per return so
+        // the log shows the toggle never fired (absence line).
+        if (self.scrollDirectWaiting) {
+            [self diagLog:@"FG DIRECT giveup stable=%ld", (long)self.scrollDirectStableCount];
+            self.scrollDirectWaiting = NO;
+        }
+        return;
+    }
+    // New return: reset the settle state so the two-tick gate
+    // counts ticks of THIS return, not the previous one.
+    if (self.scrollDirectSeenReturnTime != self.lastForegroundReturnTime) {
+        self.scrollDirectSeenReturnTime = self.lastForegroundReturnTime;
+        self.scrollDirectStableCount = 0;
+        self.scrollDirectLastScrollAddress = 0;
+        self.scrollDirectLastFrameSize = CGSizeZero;
+        self.scrollDirectLastContentSize = CGSizeZero;
+        self.scrollDirectWaiting = NO;
+        self.scrollDirectGuardLogged = NO;
+        self.scrollDirectNoScrollLogged = NO;
+    }
+    // One toggle per return.
+    if (self.scrollDirectDoneReturnTime == self.lastForegroundReturnTime) return;
+    if (![self refreshTabBarController]) {
+        if (!self.scrollDirectGuardLogged) {
+            [self diagLog:@"FG DIRECT no live tabs"];
+            self.scrollDirectGuardLogged = YES;
+        }
+        return;
+    }
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !tabs.tabBar) {
+        if (!self.scrollDirectGuardLogged) {
+            [self diagLog:@"FG DIRECT no tab bar"];
+            self.scrollDirectGuardLogged = YES;
+        }
+        return;
+    }
+    if (tabs.presentedViewController) {
+        if (!self.scrollDirectGuardLogged) {
+            [self diagLog:@"FG DIRECT skipped sheet=%@", CodaShortClassName([tabs.presentedViewController class])];
+            self.scrollDirectGuardLogged = YES;
+        }
+        return;
+    }
+    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+    if (!scroll) {
+        self.scrollDirectStableCount = 0;
+        self.scrollDirectWaiting = YES;
+        if (!self.scrollDirectNoScrollLogged) {
+            [self diagLog:@"FG DIRECT no scroll"];
+            self.scrollDirectNoScrollLogged = YES;
+        }
+        return;
+    }
+    self.scrollDirectWaiting = YES;
+    self.scrollDirectNoScrollLogged = NO;
+    NSUInteger addr = (NSUInteger)scroll;
+    CGSize frameSize = scroll.frame.size;
+    CGSize contentSize = scroll.contentSize;
+    CGFloat offY = scroll.contentOffset.y;
+    if (addr == self.scrollDirectLastScrollAddress &&
+        CGSizeEqualToSize(frameSize, self.scrollDirectLastFrameSize) &&
+        CGSizeEqualToSize(contentSize, self.scrollDirectLastContentSize)) {
+        self.scrollDirectStableCount++;
+    } else {
+        // New geometry (first sight, or the hosting layer moved
+        // the scroll view): this tick is the new baseline.
+        self.scrollDirectStableCount = 1;
+        self.scrollDirectLastScrollAddress = addr;
+        self.scrollDirectLastFrameSize = frameSize;
+        self.scrollDirectLastContentSize = contentSize;
+    }
+    [self diagLog:@"FG DIRECT settle scroll=%p offY=%.0f frame=%.0fx%.0f cs=%.0fx%.0f stable=%ld",
+        scroll, offY, frameSize.width, frameSize.height,
+        contentSize.width, contentSize.height, (long)self.scrollDirectStableCount];
+    if (self.scrollDirectStableCount < 2) return;
+    // Settled on two consecutive ticks: toggle 2→1→2. The getter
+    // is read first so the log shows what was actually there.
+    self.scrollDirectDoneReturnTime = self.lastForegroundReturnTime;
+    self.scrollDirectWaiting = NO;
+    NSInteger getter = CodaGetTabBarMinimizeBehavior(tabs);
+    [self diagLog:@"FG DIRECT toggle getter=%ld ->1", (long)getter];
+    CodaSetTabBarMinimizeBehavior(tabs, 1); // Never
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.enabled) return;
+        // The 0.15s window is tiny, but do not re-assert
+        // .onScrollDown if the style changed or the phone rotated
+        // in it — maintainScrollCollapse / applyCurrentStyle own
+        // those states and will re-assert the right value.
+        if (![[strongSelf readStyle] isEqualToString:kStyleScrollCollapse] ||
+            ![strongSelf isPortraitInterface]) {
+            [strongSelf diagLog:@"FG DIRECT toggle aborted"];
+            return;
+        }
+        if (![strongSelf refreshTabBarController]) return;
+        UITabBarController *tabs2 = strongSelf.tabBarController;
+        if (!tabs2) return;
+        CodaSetTabBarMinimizeBehavior(tabs2, 2); // OnScrollDown
+        [strongSelf diagLog:@"FG DIRECT toggle ->2 getter=%ld", (long)CodaGetTabBarMinimizeBehavior(tabs2)];
+    });
 }
 
 #pragma mark - Orientation (v10: portrait only)
@@ -4557,6 +4709,9 @@ static NSString *CodaShortClassName(Class cls) {
         // v8 heartbeat: keep .onScrollDown in force while the style
         // is scrollCollapse (the app's re-render can reset it).
         [strongSelf maintainScrollCollapse];
+        // v1.30-scroll-direct: late gated re-apply of the minimise
+        // behaviour after a foreground return (direct reconnection).
+        [strongSelf foregroundDirectReconnectTick];
         // v1.26 (eighth pass, diagnostic only): heartbeat log for
         // scroll-collapse (offset + getter + tab bar hidden +
         // frame, plus a bottom-zone dump while scrolling to catch
