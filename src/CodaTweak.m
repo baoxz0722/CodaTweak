@@ -2163,6 +2163,12 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)traceShowNowPlayingTick;
 - (void)traceRunSymbolScanOnce;
 - (void)foregroundAutoTapCurrentTab;
+// v1.30-scrolldiag (log-only): foreground-return diagnostic for the
+// scroll-collapse observation break — one snapshot line per return
+// (notify + 0.4s) plus the delegate/items block. Read-only; no
+// behaviour change.
+- (void)foregroundScrollCollapseDiagSnapshot:(NSString *)tag;
+- (void)foregroundScrollCollapseDiagDelegate;
 - (void)collectTabButtonsInView:(UIView *)view into:(NSMutableArray<UIControl *> *)out remaining:(NSInteger *)remaining;
 - (BOOL)isPortraitInterface;
 - (void)diagLogBottomZoneDump;
@@ -2215,7 +2221,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.29";
+    self.title = @"CodaTweak v1.30";
     return self;
 }
 
@@ -2707,6 +2713,12 @@ static NSString *CodaShortClassName(Class cls) {
         if (CFAbsoluteTimeGetCurrent() - strongSelf.lastForegroundReturnTime < 1.0) return;
         strongSelf.lastForegroundReturnTime = CFAbsoluteTimeGetCurrent();
         [strongSelf diagLog:@"FG notification received"];
+        // v1.30-scrolldiag (log-only): snapshot the selected tab's
+        // scroll view at the moment the return is first observed,
+        // before the 0.4s settle — compared against the 0.4s
+        // snapshot below, it shows whether the scroll pointer or
+        // selected view controller changed across the return.
+        [strongSelf foregroundScrollCollapseDiagSnapshot:@"notify"];
         // v1.26 (thirteenth pass): tap the currently selected tab
         // button once, 0.4s after the return, so the UI is back
         // before the tap. The 1s dedupe above guarantees one
@@ -2716,6 +2728,14 @@ static NSString *CodaShortClassName(Class cls) {
         __weak typeof(strongSelf) weakTap = strongSelf;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             __strong typeof(weakTap) strongTap = weakTap;
+            // v1.30-scrolldiag (log-only): same snapshot 0.4s after
+            // the return, plus the delegate/items block — the
+            // notify-vs-return comparison decides whether the
+            // delegate path, settling time, or the appearance cycle
+            // is the missing re-attach trigger. The auto-tap below
+            // is unchanged (v1.29 behaviour).
+            if (strongTap) [strongTap foregroundScrollCollapseDiagSnapshot:@"return"];
+            if (strongTap) [strongTap foregroundScrollCollapseDiagDelegate];
             if (strongTap) [strongTap foregroundAutoTapCurrentTab];
         });
     }];
@@ -2804,6 +2824,84 @@ static NSString *CodaShortClassName(Class cls) {
     } @catch (NSException *e) {
         [self diagLog:@"FG auto-tap failed sel=%ld %@", (long)sel, e.reason ?: @"?"];
     }
+}
+
+/// v1.30-scrolldiag (log-only): one snapshot line for the
+/// scroll-collapse foreground diagnostic. Captures, at the moment
+/// it is called, the selected tab, the selected view controller's
+/// class, the main scroll view's pointer and offset, the minimise
+/// getter, and any presented sheet. Called twice per return —
+/// at the notification ("notify") and 0.4s later ("return") — so
+/// the two lines show whether the scroll pointer or selected
+/// controller changed across the settle window. Read-only: it
+/// never sets anything. Scroll-collapse + portrait only, and
+/// switch-gated like every other diagLog: line (diagLog: returns
+/// early when the switch is OFF).
+- (void)foregroundScrollCollapseDiagSnapshot:(NSString *)tag {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self foregroundScrollCollapseDiagSnapshot:tag]; });
+        return;
+    }
+    if (!self.enabled) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface]) return;
+    if (![self refreshTabBarController]) {
+        [self diagLog:@"FG DIAG %@ no live tabs", tag];
+        return;
+    }
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs) {
+        [self diagLog:@"FG DIAG %@ no tabs", tag];
+        return;
+    }
+    NSInteger sel = tabs.selectedIndex;
+    NSInteger getter = CodaGetTabBarMinimizeBehavior(tabs);
+    UIViewController *selected = tabs.selectedViewController;
+    NSString *sheet = tabs.presentedViewController ? CodaShortClassName([tabs.presentedViewController class]) : @"-";
+    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+    if (!scroll) {
+        [self diagLog:@"FG DIAG %@ sel=%ld selVC=%@ scroll=(nil) offY=- getter=%ld sheet=%@",
+            tag, (long)sel, CodaShortClassName([selected class]), (long)getter, sheet];
+        return;
+    }
+    [self diagLog:@"FG DIAG %@ sel=%ld selVC=%@ scroll=%p offY=%.0f getter=%ld sheet=%@",
+        tag, (long)sel, CodaShortClassName([selected class]), scroll, scroll.contentOffset.y, (long)getter, sheet];
+}
+
+/// v1.30-scrolldiag (log-only): the delegate/items half of the
+/// foreground diagnostic, logged once per return (0.4s after it).
+/// The delegate class and the respondsToSelector: result are
+/// logged as SEPARATE values, and the items count and nil-ness
+/// separately too — a combined "no targets" line hid which of
+/// the four conditions failed. Together with the snapshot lines
+/// this decides the next fix: delegate present + responds + items
+/// populated => a delegate-driven bounce; anything missing =>
+/// settling time is the trigger; and the viewDidAppear line (see
+/// codaTweak_viewDidAppear:) decides the appearance-cycle branch.
+/// Read-only: it never calls the delegate or touches selection.
+- (void)foregroundScrollCollapseDiagDelegate {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self foregroundScrollCollapseDiagDelegate]; });
+        return;
+    }
+    if (!self.enabled) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface]) return;
+    if (![self refreshTabBarController]) {
+        [self diagLog:@"FG DIAG return no live tabs"];
+        return;
+    }
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !tabs.tabBar) {
+        [self diagLog:@"FG DIAG return no tab bar"];
+        return;
+    }
+    id<UITabBarDelegate> delegate = tabs.tabBar.delegate;
+    NSString *delegateClass = delegate ? NSStringFromClass([delegate class]) : @"nil";
+    BOOL responds = delegate ? [delegate respondsToSelector:@selector(tabBar:didSelectItem:)] : NO;
+    NSArray<UITabBarItem *> *items = tabs.tabBar.items;
+    [self diagLog:@"FG DIAG return delegate=%@ responds=%d items=%ld itemsNil=%d",
+        delegateClass, (int)responds, (long)(items ? items.count : 0), (int)(items == nil)];
 }
 
 /// Recursive _UITabButton collector for foregroundAutoTapCurrentTab.
@@ -7463,6 +7561,19 @@ static void collectAccessibleElementsInView(UIView *view,
     // After the exchange, this selector holds the ORIGINAL
     // implementation — this call is NOT recursion at runtime.
     [self codaTweak_viewDidAppear:animated];
+    // v1.30-scrolldiag (log-only): does viewDidAppear fire for a
+    // page on a foreground return? Logged only inside the 10s
+    // window after a return, so normal navigation stays quiet.
+    // If no such line appears after a return, the appearance
+    // cycle itself never runs on return — a strong lead.
+    {
+        CodaTweakManager *manager = [CodaTweakManager sharedManager];
+        if (manager.lastForegroundReturnTime > 0 &&
+            (CFAbsoluteTimeGetCurrent() - manager.lastForegroundReturnTime) <= 10.0) {
+            [manager diagLog:@"FG DIAG viewDidAppear %@ animated=%d",
+                CodaShortClassName([self class]), (int)animated];
+        }
+    }
     [[CodaTweakManager sharedManager] refreshSettingsEntryButton];
     // v8: every page appearance also re-asserts scrollCollapse
     // (the new page's render can reset the minimize behaviour).
