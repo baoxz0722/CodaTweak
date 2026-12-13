@@ -8021,6 +8021,106 @@ static void collectAccessibleElementsInView(UIView *view,
         imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
+
+/// Alpha (ink) bounding box of an image, in points. The native
+/// house/compass tab images carry transparent padding, so at
+/// intrinsic frame size their rendered glyph ink is smaller
+/// than native (user 2026-12-14: 音乐库 correct, 推荐/探索 too
+/// small — the library glyph fills its 27x27 frame, the other
+/// two do not). Measured once per icon and cached by caller.
+- (CGRect)drawnAlphaInkRectOfImage:(UIImage *)image {
+    CGRect full = CGRectMake(0, 0, image.size.width, image.size.height);
+    CGImageRef cg = image.CGImage;
+    if (!cg) return full;
+    size_t pw = CGImageGetWidth(cg);
+    size_t ph = CGImageGetHeight(cg);
+    if (pw == 0 || ph == 0) return full;
+    CGFloat f = MIN(1.0, 160.0 / (CGFloat)MAX(pw, ph));
+    size_t w = MAX((size_t)1, (size_t)(pw * f));
+    size_t h = MAX((size_t)1, (size_t)(ph * f));
+    unsigned char *buf = calloc(w * h, 1);
+    if (!buf) return full;
+    CGContextRef ctx = CGBitmapContextCreate(buf, w, h, 8, w,
+                                             NULL, kCGImageAlphaOnly);
+    if (!ctx) { free(buf); return full; }
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+    CGContextRelease(ctx);
+    size_t minX = w, minY = h, maxX = 0, maxY = 0;
+    BOOL found = NO;
+    for (size_t y = 0; y < h; y++) {
+        for (size_t x = 0; x < w; x++) {
+            if (buf[y * w + x] > 12) {
+                found = YES;
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+        }
+    }
+    free(buf);
+    if (!found) return full;
+    // Bitmap rows are top-down; convert pixel bounds to points.
+    return CGRectMake((CGFloat)minX / (CGFloat)w * image.size.width,
+                      (CGFloat)minY / (CGFloat)h * image.size.height,
+                      (CGFloat)(maxX - minX + 1) / (CGFloat)w * image.size.width,
+                      (CGFloat)(maxY - minY + 1) / (CGFloat)h * image.size.height);
+}
+
+/// Icon frame for a tab/capsule icon centred at `center`, scaled
+/// so the RENDERED GLYPH INK matches the native measured glyph
+/// size (推荐 27.0x24.0pt, 探索 23.3x23.3pt from the 3x
+/// comparison screenshots). 音乐库 is left exactly as drawn6
+/// (intrinsic size, no offset) — the user confirmed it correct.
+/// The frame origin compensates asymmetric padding so the ink
+/// centre, not the image centre, sits on `center`.
+- (CGRect)drawnIconFrameForIndex:(NSInteger)index
+                           image:(UIImage *)image
+                          center:(CGPoint)center {
+    CGSize size = image ? image.size : CGSizeZero;
+    if (size.width <= 0 || size.height <= 0)
+        size = CGSizeMake(27.0, 27.0);
+    if (index == 2 || !image) {
+        return CGRectMake(center.x - size.width / 2.0,
+                          center.y - size.height / 2.0,
+                          size.width, size.height);
+    }
+    CGSize target = (index == 0) ? CGSizeMake(27.0, 24.0)
+                                 : CGSizeMake(23.3, 23.3);
+    static NSMutableDictionary<NSString *, NSValue *> *inkCache = nil;
+    static dispatch_once_t inkOnce;
+    dispatch_once(&inkOnce, ^{ inkCache = [NSMutableDictionary dictionary]; });
+    NSString *key = [NSString stringWithFormat:@"%ld-%.1fx%.1f-%.0f",
+                     (long)index, size.width, size.height, image.scale];
+    NSValue *cached = inkCache[key];
+    CGRect ink;
+    if (cached) {
+        ink = cached.CGRectValue;
+    } else {
+        ink = [self drawnAlphaInkRectOfImage:image];
+        inkCache[key] = [NSValue valueWithCGRect:ink];
+        [self diagLog:@"FG DRAWN icon-ink i=%ld img=%.1fx%.1f ink=%.1f,%.1f %.1fx%.1f target=%.1fx%.1f",
+            (long)index, size.width, size.height,
+            ink.origin.x, ink.origin.y, ink.size.width, ink.size.height,
+            target.width, target.height];
+    }
+    if (ink.size.width <= 0 || ink.size.height <= 0) {
+        return CGRectMake(center.x - size.width / 2.0,
+                          center.y - size.height / 2.0,
+                          size.width, size.height);
+    }
+    CGFloat scale = 0.5 * (target.width / ink.size.width +
+                           target.height / ink.size.height);
+    // Only ever enlarge (padding compensation), capped so a
+    // mis-measured ink rect can never blow the icon up.
+    scale = MIN(MAX(scale, 1.0), 1.6);
+    CGSize frameSize = CGSizeMake(size.width * scale, size.height * scale);
+    CGPoint inkCenter = CGPointMake(CGRectGetMidX(ink) * scale,
+                                    CGRectGetMidY(ink) * scale);
+    return CGRectMake(center.x - inkCenter.x, center.y - inkCenter.y,
+                      frameSize.width, frameSize.height);
+}
+
 /// Build the whole drawn bar once (host + expanded player + tab
 /// glass + capsule + compact pill). Frame-based; layout is
 /// applied by drawnLayoutElements from the cached geometry.
@@ -8177,12 +8277,8 @@ static void collectAccessibleElementsInView(UIView *view,
         button.frame = CGRectMake(centerX - buttonW / 2.0, 0,
                                   buttonW, tabH);
         UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
-        CGSize iconSize = icon.image ? icon.image.size : CGSizeZero;
-        if (iconSize.width <= 0 || iconSize.height <= 0)
-            iconSize = CGSizeMake(27.0, 27.0);
-        icon.frame = CGRectMake(buttonW / 2.0 - iconSize.width / 2.0,
-                                kDrawnTabIconCenterY - iconSize.height / 2.0,
-                                iconSize.width, iconSize.height);
+        icon.frame = [self drawnIconFrameForIndex:i image:icon.image
+            center:CGPointMake(buttonW / 2.0, kDrawnTabIconCenterY)];
         UILabel *label = self.drawnTabLabels[(NSUInteger)i];
         label.frame = CGRectMake(0,
             kDrawnTabLabelCenterY - kDrawnTabLabelHeight / 2.0,
@@ -8203,14 +8299,9 @@ static void collectAccessibleElementsInView(UIView *view,
     self.drawnCapsuleButton.frame = self.drawnCapsule.bounds;
     CGFloat capW = self.drawnCapsuleFrame.size.width;
     CGFloat capH = self.drawnCapsuleFrame.size.height;
-    CGSize capsuleIconSize = self.drawnCapsuleIcon.image ?
-        self.drawnCapsuleIcon.image.size : CGSizeZero;
-    if (capsuleIconSize.width <= 0 || capsuleIconSize.height <= 0)
-        capsuleIconSize = CGSizeMake(27.0, 27.0);
     self.drawnCapsuleIcon.frame =
-        CGRectMake((capW - capsuleIconSize.width) / 2.0,
-                   (capH - capsuleIconSize.height) / 2.0,
-                   capsuleIconSize.width, capsuleIconSize.height);
+        [self drawnIconFrameForIndex:sel image:self.drawnCapsuleIcon.image
+            center:CGPointMake(capW / 2.0, capH / 2.0)];
     // Restore the settled morph endpoint: layout above writes
     // expanded frames for every element, and a stale expanded
     // tab-glass frame surviving while collapsed is exactly the
@@ -8342,13 +8433,8 @@ static void collectAccessibleElementsInView(UIView *view,
         if (!self.drawnAnimating && icon.image &&
             self.drawnTabFrame.size.width > 0) {
             CGFloat buttonW = self.drawnTabFrame.size.width / 3.0 + 4.0;
-            CGSize iconSize = icon.image.size;
-            if (iconSize.width > 0 && iconSize.height > 0) {
-                icon.frame = CGRectMake(
-                    buttonW / 2.0 - iconSize.width / 2.0,
-                    kDrawnTabIconCenterY - iconSize.height / 2.0,
-                    iconSize.width, iconSize.height);
-            }
+            icon.frame = [self drawnIconFrameForIndex:i image:icon.image
+                center:CGPointMake(buttonW / 2.0, kDrawnTabIconCenterY)];
         }
         icon.tintColor = isSelected ? accent : grey;
         self.drawnTabLabels[(NSUInteger)i].textColor = isSelected ? accent : grey;
@@ -8358,16 +8444,12 @@ static void collectAccessibleElementsInView(UIView *view,
         if (icon) self.drawnCapsuleIcon.image = icon;
         if (!self.drawnAnimating && self.drawnCapsuleIcon.image &&
             self.drawnCapsuleFrame.size.width > 0) {
-            CGSize capsuleIconSize = self.drawnCapsuleIcon.image.size;
-            if (capsuleIconSize.width > 0 &&
-                capsuleIconSize.height > 0) {
-                self.drawnCapsuleIcon.frame = CGRectMake(
-                    (self.drawnCapsuleFrame.size.width -
-                        capsuleIconSize.width) / 2.0,
-                    (self.drawnCapsuleFrame.size.height -
-                        capsuleIconSize.height) / 2.0,
-                    capsuleIconSize.width, capsuleIconSize.height);
-            }
+            self.drawnCapsuleIcon.frame =
+                [self drawnIconFrameForIndex:selected
+                                       image:self.drawnCapsuleIcon.image
+                                      center:CGPointMake(
+                    self.drawnCapsuleFrame.size.width / 2.0,
+                    self.drawnCapsuleFrame.size.height / 2.0)];
         }
         self.drawnCapsuleIcon.tintColor = accent;
         // Move the button-shaped highlight to the selected slot.
@@ -8510,20 +8592,32 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         CGAffineTransformMakeScale(transportScale, transportScale);
     self.drawnNextButton.transform =
         CGAffineTransformMakeScale(transportScale, transportScale);
-    CGFloat widthFactor = 1.0 - CodaDrawnSmoothStep(0.08, 0.58, pc);
-    self.drawnPrevWidthConstraint.constant = 36.0 * widthFactor;
-    self.drawnNextWidthConstraint.constant = 36.0 * widthFactor;
-    // Land EXACTLY on the pill layout at pc=1 (play right
-    // edge flush, texts 8pt from play) so the endpoint swap
-    // has no jump: next trailing -4 -> -20 compensates the
-    // two 10pt transport spacings at zero width, and texts
-    // trailing -10 -> +2 completes the 8pt pill gap.
-    CGFloat transportLayout = CodaDrawnSmoothStep(0.08, 0.88, pc);
+    // ONE layout curve for widths + trailing + texts, done by
+    // pc=0.70. The old split curves (widths done at 0.58,
+    // trailing creeping to 0.88) made the play button drift
+    // relative to the frame through the spring tail — the
+    // player sat in the wrong place, hitched, then settled
+    // (user 2026-12-14). Now content reflow finishes together
+    // and the last stretch is a pure frame lerp landing
+    // exactly on the pill. Land EXACTLY on the pill layout
+    // (play right edge flush, texts 8pt from play) so the
+    // endpoint swap has no jump: next trailing -4 -> -20
+    // compensates the two 10pt transport spacings at zero
+    // width, and texts trailing -10 -> +2 completes the 8pt
+    // pill gap.
+    CGFloat transportLayout = CodaDrawnSmoothStep(0.05, 0.70, pc);
+    self.drawnPrevWidthConstraint.constant =
+        36.0 * (1.0 - transportLayout);
+    self.drawnNextWidthConstraint.constant =
+        36.0 * (1.0 - transportLayout);
     self.drawnNextTrailingConstraint.constant =
         CodaDrawnLerp(-4.0, -20.0, transportLayout);
     self.drawnTextsTrailingConstraint.constant =
         CodaDrawnLerp(-10.0, 2.0, transportLayout);
-    [self.drawnExpandedPlayer layoutIfNeeded];
+    // Synchronous layout only while constants are moving;
+    // after that the frame lerp alone drives the player and
+    // async layout follows the frame.
+    if (pc < 0.80) [self.drawnExpandedPlayer layoutIfNeeded];
 
     // Tab internals converge on the capsule centre in SCREEN
     // space, driven by the SAME progress as the glass/player
@@ -8539,7 +8633,14 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
     CGFloat tabH = self.drawnTabFrame.size.height;
     CGRect glassBounds = self.drawnTabGlass.bounds;
-    CGFloat converge = pc;
+    // Converge runs slightly AHEAD of the frame lerp
+    // (pc^0.82): the selected icon/highlight reach the
+    // capsule centre in step with the pill instead of
+    // creeping through the spring tail — the left button
+    // felt slow (user 2026-12-14). Still exactly 0/1 at the
+    // endpoints, still a pure function of pc, so reversal
+    // stays seamless and no second surface ever shows.
+    CGFloat converge = pow(pc, 0.82);
     CGFloat labelAlpha = 1.0 - CodaDrawnSmoothStep(0.0, 0.35, pc);
     CGFloat unselectedAlpha =
         1.0 - CodaDrawnSmoothStep(0.05, 0.45, pc);
@@ -8561,16 +8662,12 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         button.frame = CGRectMake(centerX - buttonW / 2.0, 0,
                                   buttonW, glassBounds.size.height);
         UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
-        CGSize iconSize = icon.image ? icon.image.size : CGSizeZero;
-        if (iconSize.width <= 0 || iconSize.height <= 0)
-            iconSize = CGSizeMake(27.0, 27.0);
         CGFloat iconCenterY = CodaDrawnLerp(
             CGRectGetMinY(self.drawnTabFrame) + kDrawnTabIconCenterY,
             capsuleCenterY, converge) -
             CGRectGetMinY(self.drawnTabGlass.frame);
-        icon.frame = CGRectMake(buttonW / 2.0 - iconSize.width / 2.0,
-                                iconCenterY - iconSize.height / 2.0,
-                                iconSize.width, iconSize.height);
+        icon.frame = [self drawnIconFrameForIndex:i image:icon.image
+            center:CGPointMake(buttonW / 2.0, iconCenterY)];
         icon.alpha = isSelected ? 1.0 : unselectedAlpha;
         CGFloat iconScale = isSelected ? 1.0 :
             CodaDrawnLerp(1.0, 0.72, converge);
@@ -8608,14 +8705,10 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     CGFloat capW = self.drawnCapsuleFrame.size.width;
     CGFloat capH = self.drawnCapsuleFrame.size.height;
     self.drawnCapsuleButton.frame = self.drawnCapsule.bounds;
-    CGSize capsuleIconSize = self.drawnCapsuleIcon.image ?
-        self.drawnCapsuleIcon.image.size : CGSizeZero;
-    if (capsuleIconSize.width <= 0 || capsuleIconSize.height <= 0)
-        capsuleIconSize = CGSizeMake(27.0, 27.0);
     self.drawnCapsuleIcon.frame =
-        CGRectMake((capW - capsuleIconSize.width) / 2.0,
-                   (capH - capsuleIconSize.height) / 2.0,
-                   capsuleIconSize.width, capsuleIconSize.height);
+        [self drawnIconFrameForIndex:selected
+                               image:self.drawnCapsuleIcon.image
+                              center:CGPointMake(capW / 2.0, capH / 2.0)];
     self.drawnCapsuleIcon.alpha = 1.0;
 }
 
@@ -8635,12 +8728,15 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnMorphLastTimestamp = timestamp;
     if (dt <= 0) return;
     if (dt > 1.0 / 30.0) dt = 1.0 / 30.0;
-    // Response ~0.41s, damping ratio ~0.92: fluid settle in
-    // ~0.45-0.5s, near-critically damped so the bar lands
+    // Response ~0.31s, damping ratio ~0.97: fluid settle in
+    // ~0.35-0.4s, near-critically damped so the bar lands
     // directly on its final rect with no drop/settle bounce.
-    const CGFloat omega = 15.5;
+    // Drawn6's omega 15.5 / 0.92 tail crept for ~0.15s at
+    // the end — capsule felt slow, player hung off-position
+    // then hitched into place (user 2026-12-14).
+    const CGFloat omega = 20.5;
     const CGFloat stiffness = omega * omega;
-    const CGFloat damping = 2.0 * 0.92 * omega;
+    const CGFloat damping = 2.0 * 0.97 * omega;
     CGFloat x = self.drawnMorphProgress;
     CGFloat v = self.drawnMorphVelocity;
     CGFloat target = self.drawnMorphTarget;
@@ -8653,7 +8749,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     }
     self.drawnMorphProgress = x;
     self.drawnMorphVelocity = v;
-    if (fabs(x - target) < 0.002 && fabs(v) < 0.05) {
+    if (fabs(x - target) < 0.003 && fabs(v) < 0.8) {
         [self drawnApplyCollapsedInstantly:(target > 0.5)];
         return;
     }
@@ -8716,7 +8812,10 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     }
     self.drawnCollapsed = collapsed;
     self.drawnMorphTarget = target;
-    self.drawnMorphLastTimestamp = 0;
+    // Seed the timestamp NOW so the first display-link tick
+    // advances the spring by the real dt instead of spending
+    // a dead frame re-posing the start frame (slow start).
+    self.drawnMorphLastTimestamp = CACurrentMediaTime();
     self.drawnAnimating = YES;
     // Pose the exact first frame: applyMorphProgress owns
     // hidden/alpha under the single-surface rule, so the
@@ -8828,14 +8927,37 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// suppressed and NOT dragging, the anchor tracks the
 /// momentum offset; while dragging, collapse is measured
 /// from the anchor exactly like the normal rule.
+/// Finger provably actively dragging THIS scroll view.
+/// isDragging alone is UNRELIABLE here: the user's drawn6 log
+/// (2026-12-14) shows dragging=1 at capsule-tap arm time with
+/// the finger OFF and the page momentum-scrolling, and the
+/// suppression cleared as "active-drag" 0.1s later after +24pt
+/// of momentum travel — on her iOS 27.3 beta 1 SwiftUI scroll
+/// view isDragging does not mean finger-down. The pan gesture
+/// state is the finger evidence (began/changed only while a
+/// touch is driving it; ended/possible during inertia), and
+/// isDecelerating is the momentum evidence. Require both:
+/// pan began/changed AND not decelerating.
+- (BOOL)drawnScrollFingerActivelyDragging:(UIScrollView *)scroll {
+    if (!scroll) return NO;
+    UIGestureRecognizerState pan = scroll.panGestureRecognizer.state;
+    BOOL panActive = (pan == UIGestureRecognizerStateBegan ||
+                      pan == UIGestureRecognizerStateChanged);
+    return panActive && !scroll.isDecelerating;
+}
+
 - (void)drawnArmCollapseSuppressionWithTrigger:(NSString *)trigger
                                         scroll:(UIScrollView *)scroll
                                         offset:(CGFloat)offset {
     self.drawnCollapseSuppressed = YES;
     self.drawnSuppressArmOffset = offset;
     self.drawnSuppressHoldLogged = NO;
-    [self diagLog:@"FG DRAWN suppress arm trigger=%@ dragging=%d offY=%.0f",
-        trigger, (int)(scroll && scroll.isDragging), offset];
+    [self diagLog:@"FG DRAWN suppress arm trigger=%@ dragging=%d decel=%d tracking=%d pan=%ld finger=%d offY=%.0f",
+        trigger, (int)(scroll && scroll.isDragging),
+        (int)(scroll && scroll.isDecelerating),
+        (int)(scroll && scroll.isTracking),
+        (long)(scroll ? scroll.panGestureRecognizer.state : -1),
+        (int)[self drawnScrollFingerActivelyDragging:scroll], offset];
 }
 
 /// Per-frame tick: morph spring, native-hide drift check,
@@ -8956,7 +9078,11 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     // "如果有手指继续滑动则可以直接收缩"). Drag state is
     // polled every frame, also in the top zone.
     if (self.drawnCollapseSuppressed) {
-        BOOL dragging = scroll.isDragging;
+        // Finger evidence, NOT isDragging (drawn6 log proof:
+        // dragging=1 during finger-off momentum). Momentum —
+        // decelerating, or pan not began/changed — can never
+        // collapse here; only a provably active finger can.
+        BOOL dragging = [self drawnScrollFingerActivelyDragging:scroll];
         if (dragging) {
             // Active finger: normal anchor rule. Anchor tracks
             // the minimum since expand; scrolling down past
@@ -8971,8 +9097,11 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
                 offset - self.drawnAnchorOffset >
                     kDrawnCollapseDistance) {
                 self.drawnCollapseSuppressed = NO;
-                [self diagLog:@"FG DRAWN suppress clear active-drag offY=%.0f anchor=%.0f",
-                    offset, self.drawnAnchorOffset];
+                [self diagLog:@"FG DRAWN suppress clear active-drag offY=%.0f anchor=%.0f dragging=%d decel=%d tracking=%d pan=%ld suppressed=1",
+                    offset, self.drawnAnchorOffset,
+                    (int)scroll.isDragging, (int)scroll.isDecelerating,
+                    (int)scroll.isTracking,
+                    (long)scroll.panGestureRecognizer.state];
                 [self drawnSetCollapsed:YES animated:YES
                                 trigger:@"scroll-down" offset:offset];
             }
@@ -8985,9 +9114,11 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
             offset - self.drawnSuppressArmOffset >
                 kDrawnCollapseDistance) {
             self.drawnSuppressHoldLogged = YES;
-            [self diagLog:@"FG DRAWN suppress hold offY=%.0f armOffY=%.0f dragging=%d decel=%d",
+            [self diagLog:@"FG DRAWN suppress hold offY=%.0f armOffY=%.0f dragging=%d decel=%d tracking=%d pan=%ld finger=%d",
                 offset, self.drawnSuppressArmOffset,
-                (int)dragging, (int)scroll.isDecelerating];
+                (int)scroll.isDragging, (int)scroll.isDecelerating,
+                (int)scroll.isTracking,
+                (long)scroll.panGestureRecognizer.state, (int)dragging];
         }
         self.drawnAnchorOffset = offset;
         return;
@@ -9007,6 +9138,12 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         return;
     }
     if (offset - self.drawnAnchorOffset > kDrawnCollapseDistance) {
+        [self diagLog:@"FG DRAWN collapse-decision offY=%.0f anchor=%.0f dragging=%d decel=%d tracking=%d pan=%ld finger=%d suppressed=0",
+            offset, self.drawnAnchorOffset,
+            (int)scroll.isDragging, (int)scroll.isDecelerating,
+            (int)scroll.isTracking,
+            (long)scroll.panGestureRecognizer.state,
+            (int)[self drawnScrollFingerActivelyDragging:scroll]];
         [self drawnSetCollapsed:YES animated:YES
                         trigger:@"scroll-down" offset:offset];
     }
