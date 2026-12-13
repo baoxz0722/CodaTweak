@@ -2386,7 +2386,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.31";
+    self.title = @"CodaTweak v1.30";
     return self;
 }
 
