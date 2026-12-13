@@ -1756,6 +1756,80 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     return NO;
 }
 
+/// v1.30 scroll-setminimized: minimal Objective-C type-encoding
+/// parser for the private UITabBar minimised-state switch. The
+/// probe found -[UITabBar _setMinimized:] / -[UITabBar
+/// _isMinimized] on iOS 27.3 beta 1, but their exact argument /
+/// return types are not public. These helpers let the hold log
+/// both signatures and refuse to call the setter unless its one
+/// argument is a plain bool/integer type (B/c/i/s/l/q). They only
+/// READ method metadata; they never invoke the private methods.
+static const char *CodaSkipTypeEncodingQualifiers(const char *p) {
+    while (p && *p && strchr("rnNoORV", *p)) p++;
+    return p;
+}
+
+static const char *CodaSkipTypeEncoding(const char *p) {
+    p = CodaSkipTypeEncodingQualifiers(p);
+    if (!p || !*p) return p;
+    char c = *p++;
+    if (c == '@') {
+        if (*p == '"') {
+            p++;
+            while (*p && *p != '"') p++;
+            if (*p == '"') p++;
+        } else if (*p == '?') {
+            p++;
+        }
+        return p;
+    }
+    if (c == '^') return CodaSkipTypeEncoding(p);
+    if (c == '[') {
+        while (*p >= '0' && *p <= '9') p++;
+        p = CodaSkipTypeEncoding(p);
+        if (*p == ']') p++;
+        return p;
+    }
+    if (c == '{' || c == '(') {
+        char closing = (c == '{') ? '}' : ')';
+        int depth = 1;
+        while (*p && depth > 0) {
+            if (*p == c) depth++;
+            else if (*p == closing) depth--;
+            p++;
+        }
+        return p;
+    }
+    if (c == 'b') {
+        while (*p >= '0' && *p <= '9') p++;
+    }
+    return p;
+}
+
+static const char *CodaSkipTypeEncodingOffset(const char *p) {
+    while (p && *p >= '0' && *p <= '9') p++;
+    return p;
+}
+
+static char CodaMethodReturnTypeChar(Method method) {
+    if (!method) return 0;
+    const char *p = CodaSkipTypeEncodingQualifiers(method_getTypeEncoding(method));
+    return (p && *p) ? *p : 0;
+}
+
+static char CodaMethodFirstArgumentTypeChar(Method method) {
+    if (!method) return 0;
+    const char *p = method_getTypeEncoding(method);
+    if (!p) return 0;
+    p = CodaSkipTypeEncodingOffset(CodaSkipTypeEncoding(p)); // return type
+    if (!p || *p != '@') return 0;
+    p = CodaSkipTypeEncodingOffset(CodaSkipTypeEncoding(p)); // self
+    if (!p || *p != ':') return 0;
+    p = CodaSkipTypeEncodingOffset(p + 1); // _cmd
+    p = CodaSkipTypeEncodingQualifiers(p);
+    return (p && *p) ? *p : 0;
+}
+
 /// v1.26 (eighth pass, diagnostic only): shorten a class name for
 /// log lines — Swift class names can be 100+ chars, which would
 /// eat the whole 40-line viewer.
@@ -2036,6 +2110,15 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, weak) UIView *scrollCollapseKeepHiddenAccessory;
 @property (nonatomic, assign) BOOL scrollCollapseKeepHiddenReassertRetryPending;
 @property (nonatomic, assign) BOOL scrollCollapseKeepHiddenReassertIsRetry;
+// v1.30 scroll-setminimized: private -[UITabBar _setMinimized:]
+// diagnostics. The signature is logged once per launch; the
+// heartbeat read-back is change-only so a healthy hold does not
+// flood the 120-line ring. Unavailable/unsafe-signature lines
+// are also logged once, never once per heartbeat.
+@property (nonatomic, assign) BOOL scrollCollapseSetMinimizedSignatureLogged;
+@property (nonatomic, assign) BOOL scrollCollapseSetMinimizedUnavailableLogged;
+@property (nonatomic, assign) BOOL scrollCollapseSetMinimizedHeartbeatStateKnown;
+@property (nonatomic, assign) BOOL scrollCollapseSetMinimizedHeartbeatLastState;
 // v1.26 (thirteenth pass): diagnostic-log switch (settings page).
 // NO by default (v1.26 release: default OFF). When NO, diagLog:
 // records nothing new; the existing lines stay until the user
@@ -2191,6 +2274,10 @@ static NSString *CodaShortClassName(Class cls) {
 - (BOOL)applyKeepCollapsedMinimisedStateWithTabs:(UITabBarController *)tabs scroll:(UIScrollView *)scroll offY:(CGFloat)offY;
 - (void)restoreKeepCollapsedExpandedStateWithTabs:(UITabBarController *)tabs offY:(CGFloat)offY peakY:(CGFloat)peakY reason:(NSString *)reason;
 - (void)reassertKeepCollapsedMinimisedStateWithTabs:(UITabBarController *)tabs;
+- (void)logSetMinimizedSignatureIfNeededForTabBar:(UITabBar *)tabBar;
+- (NSInteger)tabBarMinimizedState:(UITabBar *)tabBar;
+- (BOOL)callSetMinimized:(BOOL)minimized tabs:(UITabBarController *)tabs context:(NSString *)context itemPlatter:(UIView *)itemPlatter compactPlatter:(UIView *)compactPlatter accessory:(UIView *)accessory;
+- (void)checkSetMinimizedHeartbeatWithTabs:(UITabBarController *)tabs itemPlatter:(UIView *)itemPlatter compactPlatter:(UIView *)compactPlatter accessory:(UIView *)accessory;
 - (void)foregroundAutoTapCurrentTab;
 - (void)collectTabButtonsInView:(UIView *)view into:(NSMutableArray<UIControl *> *)out remaining:(NSInteger *)remaining;
 - (BOOL)isPortraitInterface;
@@ -3002,6 +3089,197 @@ static NSString *CodaShortClassName(Class cls) {
     return NO;
 }
 
+
+/// v1.30 scroll-setminimized: log the private minimised-state
+/// switch signatures once per launch. This is the evidence that
+/// decides whether _setMinimized: may be called at all: the
+/// safety gate in callSetMinimized:... refuses every argument
+/// type except a plain bool/integer (B/c/i/s/l/q).
+- (void)logSetMinimizedSignatureIfNeededForTabBar:(UITabBar *)tabBar {
+    if (self.scrollCollapseSetMinimizedSignatureLogged || !tabBar) return;
+    Method setter = class_getInstanceMethod([tabBar class], NSSelectorFromString(@"_setMinimized:"));
+    Method getter = class_getInstanceMethod([tabBar class], NSSelectorFromString(@"_isMinimized"));
+    const char *setterEncoding = setter ? method_getTypeEncoding(setter) : NULL;
+    const char *getterEncoding = getter ? method_getTypeEncoding(getter) : NULL;
+    [self diagLog:@"FG SETMIN sig setter=%s getter=%s",
+        setterEncoding ?: "(null)", getterEncoding ?: "(null)"];
+    // diagLog: records nothing while the switch is OFF; only mark
+    // the signature as logged once it can actually be seen.
+    if (self.diagLogEnabled) {
+        self.scrollCollapseSetMinimizedSignatureLogged = YES;
+    }
+}
+
+/// Read -[UITabBar _isMinimized] when it exists and its return
+/// type is a plain bool/integer. Returns 1 / 0, or -1 when the
+/// state cannot be read safely (selector absent, object/struct
+/// return, or an exception). Read-only.
+- (NSInteger)tabBarMinimizedState:(UITabBar *)tabBar {
+    if (!tabBar) return -1;
+    SEL sel = NSSelectorFromString(@"_isMinimized");
+    if (!sel || ![tabBar respondsToSelector:sel]) return -1;
+    Method getter = class_getInstanceMethod([tabBar class], sel);
+    char returnType = CodaMethodReturnTypeChar(getter);
+    @try {
+        switch (returnType) {
+            case 'B':
+            case 'c':
+                return ((BOOL (*)(id, SEL))objc_msgSend)(tabBar, sel) ? 1 : 0;
+            case 'i':
+            case 's':
+                return ((int (*)(id, SEL))objc_msgSend)(tabBar, sel) != 0 ? 1 : 0;
+            case 'l':
+                return ((long (*)(id, SEL))objc_msgSend)(tabBar, sel) != 0 ? 1 : 0;
+            case 'q':
+                return ((long long (*)(id, SEL))objc_msgSend)(tabBar, sel) != 0 ? 1 : 0;
+            default:
+                return -1;
+        }
+    } @catch (NSException *e) {
+        return -1;
+    }
+}
+
+/// Call the private -[UITabBar _setMinimized:] switch, gated on
+/// its type encoding: only a plain bool/integer argument
+/// (B/c/i/s/l/q) is ever passed; an object/struct/other argument
+/// is logged and skipped, never called blind. The KC3 platter
+/// hold remains the fallback either way. Logs the state before
+/// and after, the platter flags, and the accessory container
+/// frame in tabs.view coordinates (native minimised reference:
+/// 302x48@90,836; expanded: 378x48@21,773 on her phone).
+/// Returns YES only when the setter was actually invoked.
+- (BOOL)callSetMinimized:(BOOL)minimized tabs:(UITabBarController *)tabs context:(NSString *)context itemPlatter:(UIView *)itemPlatter compactPlatter:(UIView *)compactPlatter accessory:(UIView *)accessory {
+    UITabBar *tabBar = tabs.tabBar;
+    [self logSetMinimizedSignatureIfNeededForTabBar:tabBar];
+    SEL sel = NSSelectorFromString(@"_setMinimized:");
+    if (!tabBar || !sel || ![tabBar respondsToSelector:sel]) {
+        if (!self.scrollCollapseSetMinimizedUnavailableLogged) {
+            [self diagLog:@"FG SETMIN absent context=%@ setter=0", context];
+            if (self.diagLogEnabled) {
+                self.scrollCollapseSetMinimizedUnavailableLogged = YES;
+            }
+        }
+        return NO;
+    }
+    Method setter = class_getInstanceMethod([tabBar class], sel);
+    char argType = CodaMethodFirstArgumentTypeChar(setter);
+    if (!argType || !strchr("Bcislq", argType)) {
+        if (!self.scrollCollapseSetMinimizedUnavailableLogged) {
+            const char *encoding = setter ? method_getTypeEncoding(setter) : NULL;
+            [self diagLog:@"FG SETMIN skip context=%@ argtype=%c encoding=%s",
+                context, argType ? argType : '?', encoding ?: "(null)"];
+            if (self.diagLogEnabled) {
+                self.scrollCollapseSetMinimizedUnavailableLogged = YES;
+            }
+        }
+        return NO;
+    }
+    NSInteger before = [self tabBarMinimizedState:tabBar];
+    @try {
+        switch (argType) {
+            case 'B':
+            case 'c':
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(tabBar, sel, minimized);
+                break;
+            case 'i':
+            case 's':
+                ((void (*)(id, SEL, int))objc_msgSend)(tabBar, sel, minimized ? 1 : 0);
+                break;
+            case 'l':
+                ((void (*)(id, SEL, long))objc_msgSend)(tabBar, sel, minimized ? 1L : 0L);
+                break;
+            case 'q':
+                ((void (*)(id, SEL, long long))objc_msgSend)(tabBar, sel, minimized ? 1LL : 0LL);
+                break;
+            default:
+                return NO;
+        }
+    } @catch (NSException *e) {
+        [self diagLog:@"FG SETMIN failed context=%@ target=%d reason=%@",
+            context, (int)minimized, e.reason ?: @"?"];
+        return NO;
+    }
+    NSInteger after = [self tabBarMinimizedState:tabBar];
+    CGRect accFrame = CGRectZero;
+    if (accessory) {
+        accFrame = (tabs.view && [self isView:accessory descendantOfView:tabs.view])
+            ? [accessory convertRect:accessory.bounds toView:tabs.view]
+            : accessory.frame;
+    }
+    [self diagLog:@"FG SETMIN %@ target=%d state=%ld->%ld item=%d compact=%d acc=%.0fx%.0f@%.0f,%.0f",
+        context, (int)minimized, (long)before, (long)after,
+        itemPlatter ? (int)itemPlatter.hidden : -1,
+        compactPlatter ? (int)compactPlatter.hidden : -1,
+        accFrame.size.width, accFrame.size.height,
+        accFrame.origin.x, accFrame.origin.y];
+    return YES;
+}
+
+/// Heartbeat read-back while a hold is active (called from the
+/// KC3 reassert, which runs on the 1s CommonModes heartbeat and
+/// on page appearances). A YES state is logged once per hold; a
+/// NO state after a known YES (or on the first check) is
+/// repaired by re-calling the setter once. A state that stays
+/// NO after a repair is not re-called every tick — the first
+/// repair line is the evidence, and repeating it would only
+/// flood the ring / re-trigger animations.
+- (void)checkSetMinimizedHeartbeatWithTabs:(UITabBarController *)tabs itemPlatter:(UIView *)itemPlatter compactPlatter:(UIView *)compactPlatter accessory:(UIView *)accessory {
+    NSInteger state = [self tabBarMinimizedState:tabs.tabBar];
+    if (state < 0) {
+        if (!self.scrollCollapseSetMinimizedHeartbeatStateKnown) {
+            CGRect accFrame = CGRectZero;
+            if (accessory) {
+                accFrame = (tabs.view && [self isView:accessory descendantOfView:tabs.view])
+                    ? [accessory convertRect:accessory.bounds toView:tabs.view]
+                    : accessory.frame;
+            }
+            [self diagLog:@"FG SETMIN hb state=? item=%d compact=%d acc=%.0fx%.0f@%.0f,%.0f",
+                itemPlatter ? (int)itemPlatter.hidden : -1,
+                compactPlatter ? (int)compactPlatter.hidden : -1,
+                accFrame.size.width, accFrame.size.height,
+                accFrame.origin.x, accFrame.origin.y];
+            if (self.diagLogEnabled) {
+                self.scrollCollapseSetMinimizedHeartbeatStateKnown = YES;
+                self.scrollCollapseSetMinimizedHeartbeatLastState = NO;
+            }
+        }
+        return;
+    }
+    BOOL minimized = (state != 0);
+    if (!minimized &&
+        (!self.scrollCollapseSetMinimizedHeartbeatStateKnown ||
+         self.scrollCollapseSetMinimizedHeartbeatLastState)) {
+        [self callSetMinimized:YES tabs:tabs context:@"hb-repair"
+                 itemPlatter:itemPlatter compactPlatter:compactPlatter accessory:accessory];
+        NSInteger repaired = [self tabBarMinimizedState:tabs.tabBar];
+        if (repaired >= 0) {
+            self.scrollCollapseSetMinimizedHeartbeatStateKnown = YES;
+            self.scrollCollapseSetMinimizedHeartbeatLastState = (repaired != 0);
+        }
+        return;
+    }
+    if (!self.scrollCollapseSetMinimizedHeartbeatStateKnown ||
+        self.scrollCollapseSetMinimizedHeartbeatLastState != minimized) {
+        CGRect accFrame = CGRectZero;
+        if (accessory) {
+            accFrame = (tabs.view && [self isView:accessory descendantOfView:tabs.view])
+                ? [accessory convertRect:accessory.bounds toView:tabs.view]
+                : accessory.frame;
+        }
+        [self diagLog:@"FG SETMIN hb state=%d item=%d compact=%d acc=%.0fx%.0f@%.0f,%.0f",
+            (int)minimized,
+            itemPlatter ? (int)itemPlatter.hidden : -1,
+            compactPlatter ? (int)compactPlatter.hidden : -1,
+            accFrame.size.width, accFrame.size.height,
+            accFrame.origin.x, accFrame.origin.y];
+        if (self.diagLogEnabled) {
+            self.scrollCollapseSetMinimizedHeartbeatStateKnown = YES;
+            self.scrollCollapseSetMinimizedHeartbeatLastState = minimized;
+        }
+    }
+}
+
 /// Apply the native minimised state for the hold. Resolves the
 /// four views (cached from the hold, validated, else a fresh
 /// walk), then sets the platter swap only: item platter hidden,
@@ -3035,6 +3313,16 @@ static NSString *CodaShortClassName(Class cls) {
     CGRect wrapBefore = wrapper ? wrapper.frame : CGRectZero;
     CGRect accBefore = accessory ? accessory.frame : CGRectZero;
     BOOL accInWrap = [self isView:accessory descendantOfView:wrapper];
+    // v1.30 scroll-setminimized: drive the REAL minimised state
+    // first. The probe proved -[UITabBar _setMinimized:] exists
+    // on her iOS, while the accessory trait never flips natively
+    // (0 in both states) — which is why the trait override could
+    // not compact the player. The call is signature-gated and
+    // exception-wrapped; the KC3 platter swap below stays as the
+    // fallback whatever the switch does.
+    self.scrollCollapseSetMinimizedHeartbeatStateKnown = NO;
+    [self callSetMinimized:YES tabs:tabs context:@"hold"
+             itemPlatter:itemPlatter compactPlatter:compactPlatter accessory:accessory];
     // The platter swap: the native minimised state.
     itemPlatter.hidden = YES;
     compactPlatter.hidden = NO;
@@ -3048,8 +3336,12 @@ static NSString *CodaShortClassName(Class cls) {
     // on a 420x912 screen), but layout resets it continuously,
     // so the player stays at full height here. The frames are
     // read for the log below, not set.
-    CGRect wrapAfter = wrapBefore;
-    CGRect accAfter = accBefore;
+    // Read the real after-frames: _setMinimized: may have moved
+    // the wrapper/accessory itself (that is the point of this
+    // build), and the log must show it rather than the KC3
+    // before==after placeholder.
+    CGRect wrapAfter = wrapper ? wrapper.frame : CGRectZero;
+    CGRect accAfter = accessory ? accessory.frame : CGRectZero;
     if (!wrapper) {
         [self diagLog:@"FG KC2 no wrapper (platters only)"];
     }
@@ -3083,13 +3375,21 @@ static NSString *CodaShortClassName(Class cls) {
     BOOL compactBefore = compactPlatter ? compactPlatter.hidden : NO;
     CGRect wrapBefore = wrapper ? wrapper.frame : CGRectZero;
     CGRect accBefore = accessory ? accessory.frame : CGRectZero;
+    // v1.30 scroll-setminimized: release the real minimised
+    // state first, then the KC3 manual restore below guarantees
+    // the expanded platters whatever the switch does.
+    [self callSetMinimized:NO tabs:tabs context:@"restore"
+             itemPlatter:itemPlatter compactPlatter:compactPlatter accessory:accessory];
     if (itemPlatter) itemPlatter.hidden = NO;
     if (compactPlatter) compactPlatter.hidden = YES;
     // Never touch tabs.tabBar.hidden here either: the hold never
     // hid it, so there is nothing to un-hide. KC3 rank 3a: the
-    // frames were never shifted, so there is nothing to restore.
-    CGRect wrapAfter = wrapBefore;
-    CGRect accAfter = accBefore;
+    // frames were never shifted by the plugin, so there is
+    // nothing to restore there; read the real after-frames so
+    // the log shows the switch's own movement.
+    CGRect wrapAfter = wrapper ? wrapper.frame : CGRectZero;
+    CGRect accAfter = accessory ? accessory.frame : CGRectZero;
+    self.scrollCollapseSetMinimizedHeartbeatStateKnown = NO;
     self.scrollCollapseKeepHidden = NO;
     self.scrollCollapseKeepHiddenItemPlatter = nil;
     self.scrollCollapseKeepHiddenCompactPlatter = nil;
@@ -3118,6 +3418,12 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)reassertKeepCollapsedMinimisedStateWithTabs:(UITabBarController *)tabs {
     UIView *itemPlatter = nil, *compactPlatter = nil, *wrapper = nil, *accessory = nil;
     [self keepCollapsedBottomViewsForTabs:tabs itemPlatter:&itemPlatter compactPlatter:&compactPlatter wrapper:&wrapper accessory:&accessory];
+    // v1.30 scroll-setminimized: heartbeat read-back of the real
+    // minimised state (change-only log; one repair call if it
+    // drifted back to NO). Runs even when the platter finder
+    // misses, and before the drift fix so a repaired switch is
+    // reflected in the flags read below.
+    [self checkSetMinimizedHeartbeatWithTabs:tabs itemPlatter:itemPlatter compactPlatter:compactPlatter accessory:accessory];
     if (!itemPlatter || !compactPlatter) {
         [self diagLog:@"FG KC2 reassert no platter item=%@ compact=%@",
             itemPlatter ? @"1" : @"0", compactPlatter ? @"1" : @"0"];
