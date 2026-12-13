@@ -2215,7 +2215,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.30";
+    self.title = @"CodaTweak v1.29";
     return self;
 }
 
