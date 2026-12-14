@@ -6954,14 +6954,15 @@ static void collectAccessibleElementsInView(UIView *view,
         } else {
             applyText();
         }
-    } else if (trackChanged) {
-        // Non-swipe track change: a plain crossfade.
-        applyText();
-        self.miniContent.alpha = 0;
-        [UIView animateWithDuration:0.2 animations:^{
-            self.miniContent.alpha = 1;
-        }];
     } else {
+        // v1.30-lyricfix: text-only refresh (no whole-capsule animation).
+        // A metadata / lyric tick used to flip miniContent.alpha 0 -> 1 here,
+        // which made the ENTIRE capsule blink on every lyric-driven title
+        // update. CodaMarqueeLabel's setText: already no-ops when the text is
+        // unchanged and restarts only its own scroll when it really changes,
+        // so applying text here refreshes just the title / artist marquee.
+        // Cover, play button and the capsule background stay put. The
+        // explicit swipe-to-change-track slide above is kept as-is.
         applyText();
     }
 
